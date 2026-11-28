@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -59,6 +60,12 @@ constexpr DXGI_FORMAT kBgra = DXGI_FORMAT_B8G8R8A8_UNORM;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
 
+constexpr size_t kMaxCachedShader = 256 * 1024;
+
+std::filesystem::path ShaderCacheDir() {
+    return app::ExeDir() / "shader-cache" / "dxbc-v1";
+}
+
 // perf diagnostic: where a frame's time goes, logged once a second with diag::Perf
 using PerfClock = std::chrono::steady_clock;
 double PerfMs(PerfClock::time_point t) {
@@ -72,6 +79,9 @@ struct Perf {
     double sig = 0;
     double texup = 0;
     double compile = 0;
+    double compile_peak = 0;
+    double pipeline = 0;
+    double pipeline_peak = 0;
     double clear = 0;
     double copy = 0;
     double present = 0;
@@ -100,10 +110,14 @@ struct Perf {
 Perf g_perf;
 struct PerfScope {
     double& acc;
+    double* peak = nullptr;
     bool on = diag::Perf();
     PerfClock::time_point t = on ? PerfClock::now() : PerfClock::time_point{};
     ~PerfScope() {
-        if (on) acc += PerfMs(t);
+        if (!on) return;
+        const double elapsed = PerfMs(t);
+        acc += elapsed;
+        if (peak && elapsed > *peak) *peak = elapsed;
     }
 };
 
@@ -597,6 +611,7 @@ private:
     float SamplesPerPixel() const;
     void DeliverReports();
     // shaders by source hash: Compile returns the bytecode and sets hash
+    void WarmShaders();
     ID3DBlob* Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash);
     // Blit's pipeline
     ID3D12PipelineState* EnsureBlitPipeline(DXGI_FORMAT rtv, bool over = false);
@@ -835,6 +850,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     ImGui_ImplDX12_Init(dev_.Get(), kFrames, DXGI_FORMAT_B8G8R8A8_UNORM, ui_heap_.Get(),
                         ui_heap_->GetCPUDescriptorHandleForHeapStart(), ui_heap_->GetGPUDescriptorHandleForHeapStart());
     LoadSettings();
+    WarmShaders();
     Begin();
     LOGI("d3d12: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
@@ -1431,6 +1447,42 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
     DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over), cb.gpu, slot, si);
 }
 
+void D3D12Backend::WarmShaders() {
+    const auto start = PerfClock::now();
+    const auto dir = ShaderCacheDir();
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    size_t loaded_bytes = 0;
+    for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
+        if (loaded_bytes >= 64 * 1024 * 1024) break;
+        const auto name = it->path().filename().wstring();
+        if (name.size() != 20 || name.substr(16) != L".bin" ||
+            name.find_first_not_of(L"0123456789abcdef") != 16) continue;
+        const auto key = std::wcstoull(name.c_str(), nullptr, 16);
+        std::error_code size_error;
+        const auto size = it->file_size(size_error);
+        if (size_error || size <= sizeof(uint64_t) + 4 || size > kMaxCachedShader + sizeof(uint64_t)) continue;
+        std::ifstream input(it->path(), std::ios::binary);
+        uint64_t checksum = 0;
+        ComPtr<ID3DBlob> blob;
+        if (!input.read(reinterpret_cast<char*>(&checksum), sizeof(checksum)) ||
+            FAILED(D3DCreateBlob(size - sizeof(checksum), &blob))) continue;
+        auto* bytes = static_cast<char*>(blob->GetBufferPointer());
+        const auto length = blob->GetBufferSize();
+        if (!input.read(bytes, length) || std::memcmp(bytes, "DXBC", 4) ||
+            Hash(bytes, length, key) != checksum) continue;
+        blobs_.emplace(key, std::move(blob));
+        loaded_bytes += length;
+    }
+    const size_t loaded = blobs_.size();
+    uint64_t hash = 0;
+    for (const auto* source : {kBlitHlsl, kClearHlsl, kDepthHlsl}) {
+        Compile(source, "vs", "vs_5_0", hash);
+        Compile(source, "psmain", "ps_5_0", hash);
+    }
+    LOGR("d3d12: shader warmup %.1f ms (%zu loaded, %zu compiled)", PerfMs(start), loaded, blobs_.size() - loaded);
+}
+
 ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
     // one source can hold several entry points
     uint64_t profile_seed = Hash(profile, std::strlen(profile));
@@ -1440,7 +1492,7 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
     if (it != blobs_.end()) return it->second.Get();
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> err;
-    PerfScope perf_compile{g_perf.compile};
+    PerfScope perf_compile{g_perf.compile, &g_perf.compile_peak};
     g_perf.shaders++;
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
                             D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
@@ -1451,6 +1503,24 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
         return nullptr;
     }
     blobs_[hash] = code;
+    const auto length = code->GetBufferSize();
+    if (length <= kMaxCachedShader) {
+        wchar_t name[21];
+        std::swprintf(name, std::size(name), L"%016llx.bin", static_cast<unsigned long long>(hash));
+        const auto dir = ShaderCacheDir();
+        const auto path = dir / name;
+        const auto temp = dir / (std::wstring(name) + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+        const auto* bytes = static_cast<const char*>(code->GetBufferPointer());
+        const auto checksum = Hash(bytes, length, hash);
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        if (output) {
+            output.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+            output.write(bytes, length);
+            output.close();
+            if (!output || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+                DeleteFileW(temp.c_str());
+        }
+    }
     return code.Get();
 }
 
@@ -1692,7 +1762,10 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, ID3DBlob* vs,
     if (k.topo == uint32_t(Topology::Points)) ExpandPoints(d, k.sprite);
     ComPtr<ID3D12PipelineState> pso;
     g_perf.psos++;
-    if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) LOGE("d3d12: pipeline creation failed");
+    {
+        PerfScope perf_pipeline{g_perf.pipeline, &g_perf.pipeline_peak};
+        if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) LOGE("d3d12: pipeline creation failed");
+    }
     psos_[h] = pso;
     return pso.Get();
 }
@@ -3343,6 +3416,21 @@ void D3D12Backend::BlitFrame(Target& t) {
     float vw = std::min(w, h * aspect);
     float vh = vw / aspect;
     float uv[4] = {0, 0, 1, 1};
+    if (w / h >= 16.0f / 9.0f && diag::MoviePlaying(GetTickCount64())) {
+        // The movies occupy a 4:3 canvas, including any matte baked into the source.
+        // Crop it to the output aspect at presentation so the image remains proportional.
+        const auto picture = diag::movie_picture.load(std::memory_order_relaxed);
+        const float visible_w = float(picture >> 16);
+        const float visible_h = float(picture & 0xFFFF);
+        const float crop_w = std::min(visible_w, visible_h * w / h);
+        const float crop_h = crop_w * h / w;
+        uv[2] = crop_w / 640.0f;
+        uv[3] = crop_h / 480.0f;
+        uv[0] = (1.0f - uv[2]) * 0.5f;
+        uv[1] = (1.0f - uv[3]) * 0.5f;
+        vw = w;
+        vh = h;
+    }
     D3D12_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     cl_->RSSetViewports(1, &vp);
@@ -3494,6 +3582,10 @@ void LogPerf() {
              p.sig_bytes / n / 1048576.0, p.texups / n, p.texup_bytes / n / 1048576.0, p.newtex / n,
              p.targets / n, p.rtups / n, p.shrinks / n, p.syncs / n, p.lates / n,
              (unsigned long long)p.shaders, (unsigned long long)p.psos);
+        if (p.shaders || p.psos) {
+            LOGI("perf: shader compile %.2f ms total, %.2f ms max | draw pipeline creation %.2f ms total, %.2f ms max",
+                 p.compile, p.compile_peak, p.pipeline, p.pipeline_peak);
+        }
         g_perf = Perf{};
         perf_start = PerfClock::now();
         perf_frames = 0;

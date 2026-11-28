@@ -284,6 +284,16 @@ XPP_MemoryUnitType          = 0
 # convention: a register (eax ebx ecx edx esi edi ebp) or "stack" for the next stack slot, which the callee pops
 [abi]
 
+# Catnap diagnostics record the terrain lookup before the sampler dereferences the row.
+[[hook]]
+at = 0x631A7
+call = "MechAssaultTraceTerrainRow"
+
+# Rev 1 follow camera, after its native target type check.
+[[hook]]
+at = 0xEE867
+call = "MechAssaultRawLook"
+
 # MechAssault Rev 1 gameplay camera projection and frustum.
 [[hook]]
 at = 0x3A519

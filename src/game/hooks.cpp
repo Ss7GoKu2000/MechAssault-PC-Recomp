@@ -47,8 +47,64 @@ void WriteFloat(uint32_t address, float value) {
 }  // namespace
 
 void MechAssaultNoteGameCamera();
+bool MechAssaultConsumeMouseLook(float& yaw, float& pitch);
 void MechAssaultOpenGraphics();
 void MechAssaultNotePauseMenu(bool native_graphics);
+
+// The native follow camera has resolved its target and is about to assemble the view yaw.
+__declspec(dllexport) void MechAssaultRawLook(X86Context& ctx, uint8_t*) {
+    const uint32_t camera = ctx.esi;
+    const float yaw = ReadFloat(camera + 0x14C);
+    const float pitch = ReadFloat(camera + 0x178);
+    // The native pitch update stores the upper limit first, then the lower limit.
+    const float pitch_max = ReadFloat(camera + 0x16C);
+    const float pitch_min = ReadFloat(camera + 0x170);
+    if (!std::isfinite(yaw) || !std::isfinite(pitch) || !(pitch_min <= pitch_max)) return;
+    float dx, dy;
+    if (!MechAssaultConsumeMouseLook(dx, dy) || (!dx && !dy)) return;
+
+    if (dx) {
+        constexpr uint32_t kMechHeadingMethod = 0x000FCB80;
+        constexpr uint32_t kTorsoYaw = 0x2B0;
+        const uint32_t vehicle = ctx.ebx;
+        const uint32_t vtable = vehicle ? kernel::R32(vehicle) : 0;
+        bool camera_follows_torso = false;
+        if (vtable && kernel::R32(vtable + 0xD8) == kMechHeadingMethod && kernel::R32(vehicle + 0x4B4)) {
+            const float torso = ReadFloat(vehicle + kTorsoYaw);
+            if (std::isfinite(torso)) {
+                WriteFloat(vehicle + kTorsoYaw, std::remainder(torso + dx, 360.0f));
+                // The follow camera adds torso yaw itself when both follow flags are set.
+                const uint32_t follow_flags = kernel::R32(camera + 0x164);
+                camera_follows_torso = (follow_flags & 0x0000FF00) && (follow_flags & 0x00FF0000);
+                static bool reported_torso = false;
+                if (!reported_torso) {
+                    reported_torso = true;
+                    LOGR("mechassault: direct mouse look updated the mech torso angle");
+                }
+            }
+        }
+        if (!camera_follows_torso) WriteFloat(camera + 0x14C, std::remainder(yaw + dx, 360.0f));
+    }
+    if (dy) WriteFloat(camera + 0x178, std::clamp(pitch + dy, pitch_min, pitch_max));
+
+    static bool reported = false;
+    if (!reported && (dx || dy)) {
+        reported = true;
+        LOGR("mechassault: direct mouse look reached the follow camera (%.3f, %.3f degrees)", dx, dy);
+    }
+}
+
+// The terrain row has been selected and the first sample address is in ESI.
+__declspec(dllexport) void MechAssaultTraceTerrainRow(X86Context& ctx, uint8_t*) {
+    if (!diag::TraceTerrain()) return;
+    const uint32_t grid = ctx.ecx;
+    const uint32_t column = kernel::R32(ctx.esp + 0x3C);
+    diag::terrain_sample = {
+        GetTickCount64(), grid, kernel::R32(grid + 0x850), ctx.esi - column, ctx.esi,
+        int32_t(column), int32_t(ctx.ebx) / 4, int32_t(kernel::R32(grid + 4)),
+        int32_t(kernel::R32(grid + 8)), int32_t(ctx.ebp), int32_t(kernel::R32(ctx.esp + 0x10))
+    };
+}
 
 // Rev 1 camera builder, after perspective/orthographic construction and before SetTransform.
 __declspec(dllexport) void MechAssaultNativeProjection(X86Context& ctx, uint8_t*) {

@@ -48,6 +48,14 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
             LOGE("  %s %llX, guest %08llX", r->ExceptionInformation[0] ? "write" : "read", (unsigned long long)va,
                  (unsigned long long)(va - g));
         }
+        const auto& sample = diag::terrain_sample;
+        if (sample.tick) {
+            LOGE("  Last terrain grid sample %llu ms before exception: grid=%08X table=%08X row=%08X sample=%08X",
+                 static_cast<unsigned long long>(GetTickCount64() - sample.tick),
+                 sample.grid, sample.row_table, sample.row_base, sample.sample);
+            LOGE("  Terrain sample: x=%d y=%d grid=%dx%d columns=%d rows remaining=%d",
+                 sample.x, sample.y, sample.width, sample.height, sample.columns, sample.rows_remaining);
+        }
         kernel::LogGuestStack(*t->ctx, 256);
     }
     auto dir = ExeDir() / "CrashDumps";

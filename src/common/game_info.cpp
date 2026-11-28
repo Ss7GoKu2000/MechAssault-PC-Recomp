@@ -9,10 +9,12 @@
 #include <atomic>
 #include <bitset>
 #include <cstdio>
+#include <cstdlib>
 
 #include <imgui.h>
 
 #include "core/diag.h"
+#include "core/log.h"
 
 namespace {
 std::mutex keys_mutex;
@@ -32,6 +34,27 @@ uint32_t select_missile = '3';
 uint32_t cycle_weapon = 0;
 uint32_t jump_jets = VK_SPACE;
 bool mouse_wheel_cycle = true;
+
+struct Binding {
+    const char* label;
+    uint32_t& key;
+    uint32_t default_key;
+};
+const Binding bindings[] = {
+    {"Move forward", move_forward, 'W'},
+    {"Move backward", move_backward, 'S'},
+    {"Move left", move_left, 'A'},
+    {"Move right", move_right, 'D'},
+    {"Fire weapon", fire_weapon, VK_LBUTTON},
+    {"Select energy", select_energy, '1'},
+    {"Select ballistic", select_ballistic, '2'},
+    {"Select missile", select_missile, '3'},
+    {"Cycle weapon", cycle_weapon, 0},
+    {"Jump jets", jump_jets, VK_SPACE},
+};
+constexpr uint32_t mouse_buttons[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+const Binding* binding_to_edit = nullptr;
+bool reserved_binding = false;
 int wheel_remainder = 0;
 int wheel_steps = 0;
 ULONGLONG wheel_press_until = 0;
@@ -45,6 +68,7 @@ constexpr UINT_PTR kMouseTimer = 0x4D41;
 constexpr UINT kOpenGraphics = WM_APP + 0x4D;
 constexpr ULONGLONG kCameraTimeoutMs = 200;
 bool cursor_locked = false;
+bool mouse_pointer_active = false;
 bool pause_requested = false;
 bool pause_menu_was_visible = false;
 bool start_held = false;
@@ -138,6 +162,11 @@ void ReleaseCursor() {
     ResetWheel();
 }
 
+bool HideMenuCursor() {
+    return !controls_open && !graphics_open && !diag::overlay_open.load() &&
+           (!mouse_pointer_active || diag::MoviePlaying(GetTickCount64()));
+}
+
 void UpdateCursor(HWND window) {
     const bool gameplay = GameCameraActive();
     const bool pause_menu = PauseMenuActive();
@@ -146,6 +175,12 @@ void UpdateCursor(HWND window) {
     if (!gameplay || pause_menu || pause_requested || controls_open || graphics_open || !mouse_sensitivity || IsIconic(window) ||
         GetForegroundWindow() != window || GetFocus() != window || diag::overlay_open.load()) {
         ReleaseCursor();
+        POINT pointer{};
+        RECT client{};
+        if (GetForegroundWindow() == window && GetCursorPos(&pointer) &&
+            ScreenToClient(window, &pointer) && GetClientRect(window, &client) && PtInRect(&client, pointer)) {
+            SetCursor(HideMenuCursor() ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+        }
         return;
     }
 
@@ -165,16 +200,57 @@ void UpdateCursor(HWND window) {
     SetCursor(nullptr);
 }
 
+bool DirectMouseLook() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MECHASSAULT_RAW_LOOK");
+        return !value || value[0] != '0' || value[1] != '\0';
+    }();
+    return enabled;
+}
+
 void RegisterMouse(void* window) {
     const auto hwnd = static_cast<HWND>(window);
     RAWINPUTDEVICE mouse{1, 2, 0, hwnd};
-    RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+    const bool registered = RegisterRawInputDevices(&mouse, 1, sizeof(mouse)) != FALSE;
+    if (DirectMouseLook()) {
+        LOGR("mechassault: raw mouse look enabled (Windows input %s)", registered ? "registered" : "registration failed");
+    }
     SetTimer(hwnd, kMouseTimer, 16, nullptr);
+}
+
+void AssignBinding(uint32_t key) {
+    // Swap a conflicting assignment so both actions still have reachable controls.
+    if (key && key != binding_to_edit->key) {
+        for (const auto& binding : bindings) {
+            if (&binding == binding_to_edit || binding.key != key) continue;
+            binding.key = binding_to_edit->key;
+            break;
+        }
+    }
+    binding_to_edit->key = key;
+    binding_to_edit = nullptr;
+    controls_changed = true;
+    keys.reset();
+}
+
+bool CanBindKey(uint32_t key) {
+    return key > 0 && key < keys.size() && (key < VK_F1 || key > VK_F8) &&
+           std::find(std::begin(menu_keys), std::end(menu_keys), key) == std::end(menu_keys);
 }
 
 bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flags, intptr_t* result) {
     std::lock_guard lock(keys_mutex);
+    if (controls_open && binding_to_edit && message == WM_KEYDOWN) {
+        if (!(flags & (1u << 30))) {
+            if (key == VK_ESCAPE) binding_to_edit = nullptr;
+            else if (CanBindKey(static_cast<uint32_t>(key))) AssignBinding(static_cast<uint32_t>(key));
+            else reserved_binding = true;
+        }
+        *result = 0;
+        return true;
+    }
     if (message == kOpenGraphics) {
+        binding_to_edit = nullptr;
         if (!graphics_open) graphics_draft = app::ReadGraphics();
         graphics_open = true;
         if (controls_changed) {
@@ -190,6 +266,11 @@ bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flag
         *result = 0;
         return true;
     }
+    if (message == WM_SETCURSOR && LOWORD(flags) == HTCLIENT && (cursor_locked || HideMenuCursor())) {
+        SetCursor(nullptr);
+        *result = TRUE;
+        return true;
+    }
     if (message == WM_TIMER && key == kMouseTimer) {
         if (graphics_deadline && GetTickCount64() >= graphics_deadline) RevertGraphics();
         if (!PauseMenuActive()) pause_graphics_selected = false;
@@ -199,6 +280,7 @@ bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flag
     }
     if (message == WM_DESTROY) KillTimer(static_cast<HWND>(window), kMouseTimer);
     if (message == WM_KILLFOCUS || message == WM_DESTROY || (message == WM_ACTIVATEAPP && !key)) {
+        binding_to_edit = nullptr;
         ReleaseCursor();
         keys.reset();
         menu_taps.fill(0);
@@ -237,22 +319,31 @@ bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flag
         *result = 0;
         return true;
     } else if (message == WM_INPUT && GET_RAWINPUT_CODE_WPARAM(key) == RIM_INPUT &&
-               !controls_open && !graphics_open && !diag::overlay_open.load()) {
+               (binding_to_edit || (!controls_open && !graphics_open && !diag::overlay_open.load()))) {
         RAWINPUT input{};
         UINT size = sizeof(input);
         if (GetRawInputData(reinterpret_cast<HRAWINPUT>(flags), RID_INPUT, &input, &size,
                             sizeof(RAWINPUTHEADER)) == sizeof(input) &&
             input.header.dwType == RIM_TYPEMOUSE) {
             const auto& mouse = input.data.mouse;
-            if (!(mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            if (mouse.lLastX || mouse.lLastY || mouse.usButtonFlags) mouse_pointer_active = true;
+            if (binding_to_edit) {
+                for (unsigned i = 0; i < std::size(mouse_buttons); ++i) {
+                    if (mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN << (2 * i))) {
+                        AssignBinding(mouse_buttons[i]);
+                        break;
+                    }
+                }
+                return false;
+            }
+            if (!(mouse.usFlags & MOUSE_MOVE_ABSOLUTE) && (!DirectMouseLook() || (cursor_locked && input.header.hDevice))) {
                 mouse_x = int(std::clamp<int64_t>(int64_t(mouse_x) + mouse.lLastX, -2048, 2048));
                 mouse_y = int(std::clamp<int64_t>(int64_t(mouse_y) + mouse.lLastY, -2048, 2048));
             }
-            constexpr uint32_t mouse_keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
             const bool gameplay = GameCameraActive() && !PauseMenuActive() && !pause_requested;
-            for (unsigned i = 0; i < std::size(mouse_keys); ++i) {
-                if (mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_UP << (2 * i))) keys.reset(mouse_keys[i]);
-                if (gameplay && (mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN << (2 * i)))) keys.set(mouse_keys[i]);
+            for (unsigned i = 0; i < std::size(mouse_buttons); ++i) {
+                if (mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_UP << (2 * i))) keys.reset(mouse_buttons[i]);
+                if (gameplay && (mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN << (2 * i)))) keys.set(mouse_buttons[i]);
             }
             if (gameplay && mouse_wheel_cycle && (mouse.usButtonFlags & RI_MOUSE_WHEEL)) {
                 wheel_remainder += static_cast<SHORT>(mouse.usButtonData);
@@ -275,6 +366,12 @@ bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flag
 void ApplyKeyboard(int port, input::Pad& pad) {
     if (port != 0) return;
     std::lock_guard lock(keys_mutex);
+    constexpr int stick_activity = 8000;
+    if (pad.buttons || std::ranges::any_of(pad.analog, [](uint8_t button) { return button >= 30; }) ||
+        std::abs(int(pad.lx)) >= stick_activity || std::abs(int(pad.ly)) >= stick_activity ||
+        std::abs(int(pad.rx)) >= stick_activity || std::abs(int(pad.ry)) >= stick_activity) {
+        mouse_pointer_active = false;
+    }
     const bool right_edge = (pad.buttons & (1 << 3)) && !pad_menu_right;
     const bool accept_edge = pad.analog[0] && !pad_menu_accept;
     const bool back_edge = pad.analog[1] && !pad_menu_back;
@@ -349,6 +446,7 @@ void ApplyKeyboard(int port, input::Pad& pad) {
         ResetWheel();
     }
 
+    if (DirectMouseLook()) return;
     const int sensitivity = pause_requested ? 0 : int(std::min(mouse_sensitivity, 500u));
     if (mouse_x && sensitivity)
         pad.rx = int16_t(std::clamp(mouse_x * sensitivity * 12, -32767, 32767));
@@ -357,25 +455,87 @@ void ApplyKeyboard(int port, input::Pad& pad) {
     mouse_x = mouse_y = 0;
 }
 
+void BindingName(uint32_t key, char (&name)[64]) {
+    switch (key) {
+        case 0: std::snprintf(name, sizeof(name), "Unbound"); return;
+        case VK_LBUTTON: std::snprintf(name, sizeof(name), "Left mouse"); return;
+        case VK_RBUTTON: std::snprintf(name, sizeof(name), "Right mouse"); return;
+        case VK_MBUTTON: std::snprintf(name, sizeof(name), "Middle mouse"); return;
+        case VK_XBUTTON1: std::snprintf(name, sizeof(name), "Mouse 4"); return;
+        case VK_XBUTTON2: std::snprintf(name, sizeof(name), "Mouse 5"); return;
+    }
+    const auto scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
+    const LONG key_info = (LONG(scan & 0xFF) << 16) | ((scan & 0xFF00) ? (1 << 24) : 0);
+    wchar_t label[64];
+    if (GetKeyNameTextW(key_info, label, int(std::size(label))) &&
+        WideCharToMultiByte(CP_UTF8, 0, label, -1, name, int(sizeof(name)), nullptr, nullptr)) return;
+    std::snprintf(name, sizeof(name), "Key %u", key);
+}
+
 void DrawControls() {
     if (!controls_open) return;
 
     const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(400, 0), ImGuiCond_Appearing);
-    if (ImGui::Begin("Mouse controls", &controls_open, ImGuiWindowFlags_NoCollapse)) {
-        int sensitivity = int(std::min(mouse_sensitivity, 500u));
-        if (ImGui::SliderInt("Sensitivity", &sensitivity, 0, 500, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
-            mouse_sensitivity = uint32_t(sensitivity);
-            controls_changed = true;
+    if (ImGui::Begin("Keyboard and Mouse", &controls_open, ImGuiWindowFlags_NoCollapse)) {
+        if (binding_to_edit) {
+            ImGui::Text("Change binding for %s", binding_to_edit->label);
+            ImGui::TextUnformatted("Press a key or mouse button. Esc cancels.");
+            if (reserved_binding) ImGui::TextUnformatted("That key is reserved. Choose another.");
+        } else {
+            int sensitivity = int(std::min(mouse_sensitivity, 500u));
+            if (ImGui::SliderInt("Sensitivity", &sensitivity, 0, 500, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+                mouse_sensitivity = uint32_t(sensitivity);
+                controls_changed = true;
+            }
+            if (ImGui::Checkbox("Invert Y", &mouse_invert_y)) controls_changed = true;
+            if (ImGui::Checkbox("Mouse wheel cycles weapons", &mouse_wheel_cycle)) controls_changed = true;
+            if (ImGui::BeginTable("Bindings", 3)) {
+                ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Binding", ImGuiTableColumnFlags_WidthFixed, 115.0f);
+                ImGui::TableSetupColumn("Clear", ImGuiTableColumnFlags_WidthFixed);
+                for (const auto& binding : bindings) {
+                    ImGui::PushID(binding.label);
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(binding.label);
+                    ImGui::TableNextColumn();
+                    char name[64];
+                    BindingName(binding.key, name);
+                    char button[80];
+                    std::snprintf(button, sizeof(button), "%s###change", name);
+                    if (ImGui::Button(button, ImVec2(-1, 0))) {
+                        binding_to_edit = &binding;
+                        reserved_binding = false;
+                    }
+                    ImGui::TableNextColumn();
+                    if (ImGui::SmallButton("Clear")) {
+                        binding_to_edit = &binding;
+                        AssignBinding(0);
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            if (ImGui::Button("Restore defaults")) {
+                for (const auto& binding : bindings) binding.key = binding.default_key;
+                mouse_sensitivity = 100;
+                mouse_invert_y = false;
+                mouse_wheel_cycle = true;
+                controls_changed = true;
+                keys.reset();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Done")) controls_open = false;
         }
-        if (ImGui::Checkbox("Invert Y", &mouse_invert_y)) controls_changed = true;
-        if (ImGui::Button("Done")) controls_open = false;
     }
     ImGui::End();
-    if (!controls_open && controls_changed) {
-        app::Save();
-        controls_changed = false;
+    if (!controls_open) {
+        binding_to_edit = nullptr;
+        if (controls_changed) {
+            app::Save();
+            controls_changed = false;
+        }
     }
 }
 
@@ -505,6 +665,22 @@ void DrawSettings(double) {
     DrawPauseGraphicsEntry();
 }
 }  // namespace
+
+bool MechAssaultConsumeMouseLook(float& yaw, float& pitch) {
+    if (!DirectMouseLook()) return false;
+    std::lock_guard lock(keys_mutex);
+    const int x = mouse_x;
+    const int y = mouse_y;
+    mouse_x = mouse_y = 0;
+    if (!cursor_locked || !GameCameraActive() || PauseMenuActive() ||
+        pause_requested || controls_open || graphics_open || diag::overlay_open.load()) return false;
+
+    // Degrees per Windows raw count at 100% sensitivity.
+    const float scale = 0.0008f * std::min(mouse_sensitivity, 500u);
+    yaw = x * scale;
+    pitch = y * (mouse_invert_y ? scale : -scale);
+    return scale != 0;
+}
 
 void MechAssaultNoteGameCamera() {
     last_game_camera.store(GetTickCount64(), std::memory_order_relaxed);

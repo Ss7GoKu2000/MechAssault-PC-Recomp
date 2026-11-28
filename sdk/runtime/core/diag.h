@@ -26,6 +26,27 @@ inline const std::filesystem::path& CaptureDir() {
     return dir;
 }
 
+struct TerrainSample {
+    uint64_t tick = 0;
+    uint32_t grid, row_table, row_base, sample;
+    int32_t x, y, width, height, columns, rows_remaining;
+};
+inline thread_local TerrainSample terrain_sample{};
+
+inline bool TraceTerrain() {
+    static const bool enabled = std::getenv("XBE_TERRAIN_TRACE") != nullptr;
+    return enabled;
+}
+
+inline std::atomic<uint64_t> last_movie_tick{0};
+// Picture width in the high half and height in the low half, inside the 640x480 movie canvas.
+inline std::atomic<uint32_t> movie_picture{640u << 16 | 480u};
+
+inline bool MoviePlaying(uint64_t now) {
+    const auto last = last_movie_tick.load(std::memory_order_relaxed);
+    return last && (last > now || now - last <= 100);
+}
+
 inline std::atomic<bool> overlay_open{false};
 inline std::atomic<bool> ultrawide_projection{true};
 inline std::atomic<bool> overlay_capture{false};

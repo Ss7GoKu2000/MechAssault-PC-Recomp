@@ -22,6 +22,7 @@ internal sealed class Launcher : Form
     private readonly TextBox source = new TextBox();
     private readonly Label status = new Label();
     private readonly Button check;
+    private readonly CheckBox terrainTrace = new CheckBox();
 
     [STAThread]
     private static void Main(string[] args)
@@ -68,6 +69,9 @@ internal sealed class Launcher : Form
 
         check = AddButton("Check for updates", 29, 232, 166, CheckUpdates);
         AddButton("GitHub releases", 204, 232, 156, delegate { OpenReleases(); });
+        terrainTrace.Text = "Terrain crash diagnostics";
+        terrainTrace.SetBounds(377, 232, 214, 32);
+        Controls.Add(terrainTrace);
         AddButton("Create Desktop Shortcut", 29, 277, 198, delegate { RunLauncherAction(CreateDesktopShortcut); });
         AddButton("Open Save Folder", 236, 277, 173, delegate { RunLauncherAction(() => OpenRuntimeFolder("hdd")); });
         AddButton("Open Logs Folder", 418, 277, 173, delegate { RunLauncherAction(() => OpenRuntimeFolder("logs")); });
@@ -175,6 +179,7 @@ internal sealed class Launcher : Form
                 WorkingDirectory = runtime, UseShellExecute = false
             };
             launch.EnvironmentVariables["MECHASSAULT_GAME_SOURCE"] = Path.GetFullPath(path);
+            if (terrainTrace.Checked) launch.EnvironmentVariables["XBE_TERRAIN_TRACE"] = "1";
             File.WriteAllText(Path.Combine(install, "last-game-source.txt"), path);
             Process.Start(launch);
             Close();
