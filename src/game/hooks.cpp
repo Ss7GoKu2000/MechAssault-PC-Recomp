@@ -94,6 +94,19 @@ __declspec(dllexport) void MechAssaultRawLook(X86Context& ctx, uint8_t*) {
     }
 }
 
+// Grid dimensions count cells. The row table also contains the far edge's vertex row.
+__declspec(dllexport) void MechAssaultClampTerrainRow(X86Context& ctx, uint8_t*) {
+    const int32_t height = int32_t(kernel::R32(ctx.ecx + 8));
+    if (height < 0 || height > INT32_MAX / 4) return;
+    const int32_t requested = int32_t(ctx.ebx) / 4;
+    const int32_t clamped = std::clamp(requested, 0, height);
+    if (clamped == requested) return;
+    ctx.ebx = uint32_t(clamped) * 4;
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true, std::memory_order_relaxed))
+        LOGR("mechassault: clamped terrain row %d to %d (grid height %d)", requested, clamped, height);
+}
+
 // The terrain row has been selected and the first sample address is in ESI.
 __declspec(dllexport) void MechAssaultTraceTerrainRow(X86Context& ctx, uint8_t*) {
     if (!diag::TraceTerrain()) return;
@@ -101,7 +114,7 @@ __declspec(dllexport) void MechAssaultTraceTerrainRow(X86Context& ctx, uint8_t*)
     const uint32_t column = kernel::R32(ctx.esp + 0x3C);
     diag::terrain_sample = {
         GetTickCount64(), grid, kernel::R32(grid + 0x850), ctx.esi - column, ctx.esi,
-        int32_t(column), int32_t(ctx.ebx) / 4, int32_t(kernel::R32(grid + 4)),
+        int32_t(column), int32_t(kernel::R32(ctx.esp + 0x48)) / 4, int32_t(kernel::R32(grid + 4)),
         int32_t(kernel::R32(grid + 8)), int32_t(ctx.ebp), int32_t(kernel::R32(ctx.esp + 0x10))
     };
 }

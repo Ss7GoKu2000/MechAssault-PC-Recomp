@@ -284,6 +284,11 @@ XPP_MemoryUnitType          = 0
 # convention: a register (eax ebx ecx edx esi edi ebp) or "stack" for the next stack slot, which the callee pops
 [abi]
 
+# Edge queries can request one more row than the grid allocated. Clamp the table index.
+[[hook]]
+at = 0x631A0
+call = "MechAssaultClampTerrainRow"
+
 # Catnap diagnostics record the terrain lookup before the sampler dereferences the row.
 [[hook]]
 at = 0x631A7
