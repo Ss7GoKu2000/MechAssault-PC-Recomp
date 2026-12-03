@@ -11,7 +11,6 @@ PROJECT_FILES = (
     ".gitattributes", ".gitignore", "CMakeLists.txt", "CMakePresets.json", "README.md",
     "build.bat", "release.bat", "package_release.py", "Launch-MechAssault.cmd", "Launch-MechAssault.ps1", "version.txt",
 )
-RUNTIME_FILES = ("README.md", "version.txt")
 COMPILER_FILES = ("clang.exe", "lld-link.exe", "xbe_recomp.exe", "MechAssault.lib", "LLVM-LICENSE.txt")
 CRT_FILES = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 EXCLUDED = {".git", ".vs", "__pycache__", "assets", "generated", "out", "work"}
@@ -52,8 +51,16 @@ def main():
     for directory in ("config", "src", "sdk", "launcher", "docs"):
         source.extend((file, file.relative_to(ROOT).as_posix()) for file in source_files(ROOT / directory))
 
-    windows = [(ROOT / name, name) for name in RUNTIME_FILES]
-    windows.extend((file, file.relative_to(ROOT).as_posix()) for file in source_files(ROOT / "docs"))
+    # Existing launchers only accept the updater's fixed runtime paths.
+    version_file = ROOT / "version.txt"
+    version = version_file.read_text(encoding="utf-8").strip()
+    screenshot_url = f"https://raw.githubusercontent.com/Ss7GoKu2000/MechAssault-PC-Recomp/v{version}/docs/screenshots/"
+    windows_readme = output / "README.md"
+    windows_readme.write_text(
+        (ROOT / "README.md").read_text(encoding="utf-8").replace("](docs/screenshots/", f"]({screenshot_url}"),
+        encoding="utf-8",
+    )
+    windows = [(windows_readme, "README.md"), (version_file, "version.txt")]
     launcher = output / "MechAssault.exe"
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run(
