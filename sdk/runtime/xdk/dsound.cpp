@@ -1032,6 +1032,14 @@ HLE_STDCALL(IDirectSound_GetCaps, 2) {
         if (v.is3d) free3d--;
         else free2d -= int32_t((channels - 1) / 2 + 1);
     }
+    static bool reported_2d_exhaustion = false;
+    static bool reported_3d_exhaustion = false;
+    if ((free2d <= 0 && !reported_2d_exhaustion) || (free3d <= 0 && !reported_3d_exhaustion)) {
+        LOGR("audio: guest voice pool exhausted (2D used %d/%d, 3D used %d/%d)",
+             kFree2DVoices - free2d, kFree2DVoices, kFree3DVoices - free3d, kFree3DVoices);
+    }
+    reported_2d_exhaustion = free2d <= 0;
+    reported_3d_exhaustion = free3d <= 0;
     W32(a[1], uint32_t(std::max(free2d, 0)));
     W32(a[1] + 4, uint32_t(std::max(free3d, 0)));
     W32(a[1] + 8, 0);

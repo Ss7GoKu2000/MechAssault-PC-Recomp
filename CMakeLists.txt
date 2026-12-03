@@ -37,3 +37,7 @@ endif()
 
 # target name = GAME_EXE in build.bat, xbe = GAME_XBE
 add_xbe_image(MechAssault default.xbe game.toml ${GAME_PARTITIONS} game)
+enable_language(RC)
+target_sources(MechAssault PRIVATE launcher/MechAssault.rc)
+target_include_directories(MechAssault PRIVATE "$<$<COMPILE_LANGUAGE:RC>:${CMAKE_CURRENT_SOURCE_DIR}/launcher>")
+set_property(SOURCE launcher/MechAssault.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/MechAssault.ico")

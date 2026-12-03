@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "common/campaign_test.h"
 #include "core/input.h"
 
 #define NOMINMAX
@@ -68,6 +69,11 @@ constexpr UINT_PTR kMouseTimer = 0x4D41;
 constexpr UINT kOpenGraphics = WM_APP + 0x4D;
 constexpr ULONGLONG kCameraTimeoutMs = 200;
 bool cursor_locked = false;
+uint64_t campaign_test_request = 0;
+bool campaign_test_open = false;
+CampaignTestLoadout campaign_test_draft;
+CampaignTestLoadout campaign_test_pending;
+CampaignTestLoadout campaign_test_applied{false, false, false};
 bool mouse_pointer_active = false;
 bool pause_requested = false;
 bool pause_menu_was_visible = false;
@@ -86,7 +92,7 @@ POINT locked_center{};
 app::GraphicsSettings DefaultGraphics() {
     const app::Settings defaults;
     return {defaults.display_mode, defaults.width, defaults.height, defaults.render_percent,
-            defaults.fps_cap, defaults.brightness_percent, defaults.vsync};
+            defaults.fps_cap, defaults.brightness_percent, defaults.fov_percent, defaults.vsync};
 }
 
 app::GraphicsSettings graphics_draft = DefaultGraphics();
@@ -163,7 +169,7 @@ void ReleaseCursor() {
 }
 
 bool HideMenuCursor() {
-    return !controls_open && !graphics_open && !diag::overlay_open.load() &&
+    return !controls_open && !graphics_open && !campaign_test_open && !diag::overlay_open.load() &&
            (!mouse_pointer_active || diag::MoviePlaying(GetTickCount64()));
 }
 
@@ -172,7 +178,8 @@ void UpdateCursor(HWND window) {
     const bool pause_menu = PauseMenuActive();
     if (!gameplay || (pause_menu_was_visible && !pause_menu)) pause_requested = false;
     pause_menu_was_visible = pause_menu;
-    if (!gameplay || pause_menu || pause_requested || controls_open || graphics_open || !mouse_sensitivity || IsIconic(window) ||
+    if (!gameplay || pause_menu || pause_requested || controls_open || graphics_open || campaign_test_open ||
+        !mouse_sensitivity || IsIconic(window) ||
         GetForegroundWindow() != window || GetFocus() != window || diag::overlay_open.load()) {
         ReleaseCursor();
         POINT pointer{};
@@ -188,8 +195,12 @@ void UpdateCursor(HWND window) {
     if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0) return;
     POINT center{client.right / 2, client.bottom / 2};
     if (!ClientToScreen(window, &center)) return;
-    if (cursor_locked && locked_center.x == center.x && locked_center.y == center.y) return;
     RECT clip{center.x, center.y, center.x + 1, center.y + 1};
+    if (cursor_locked && locked_center.x == center.x && locked_center.y == center.y) {
+        RECT current{};
+        // The clip rectangle is shared desktop state and can be cleared while we still have focus.
+        if (GetClipCursor(&current) && EqualRect(&clip, &current)) return;
+    }
     if (!ClipCursor(&clip)) {
         ReleaseCursor();
         return;
@@ -215,6 +226,8 @@ void RegisterMouse(void* window) {
     if (DirectMouseLook()) {
         LOGR("mechassault: raw mouse look enabled (Windows input %s)", registered ? "registered" : "registration failed");
     }
+    if (std::getenv("MECHASSAULT_TEST_TERRAIN_LIGHTING"))
+        LOGR("mechassault: terrain lighting test enabled (F10)");
     SetTimer(hwnd, kMouseTimer, 16, nullptr);
 }
 
@@ -235,11 +248,50 @@ void AssignBinding(uint32_t key) {
 
 bool CanBindKey(uint32_t key) {
     return key > 0 && key < keys.size() && (key < VK_F1 || key > VK_F8) &&
+           !(key == VK_F9 && std::getenv("MECHASSAULT_TEST_CAMPAIGN")) &&
+           !((key == VK_F10 || key == VK_F11) && std::getenv("MECHASSAULT_TEST_TERRAIN_LIGHTING")) &&
            std::find(std::begin(menu_keys), std::end(menu_keys), key) == std::end(menu_keys);
 }
 
 bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flags, intptr_t* result) {
     std::lock_guard lock(keys_mutex);
+    // Windows routes F10 through the system-key messages used for menu activation.
+    if ((key == VK_F10 || key == VK_F11) && (message == WM_KEYDOWN || message == WM_KEYUP ||
+                         message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
+        std::getenv("MECHASSAULT_TEST_TERRAIN_LIGHTING")) {
+        if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && !(flags & (1u << 30))) {
+            if (key == VK_F11) {
+                const bool show = !diag::show_terrain_material_mask.load();
+                diag::show_terrain_material_mask = show;
+                LOGR("mechassault: terrain material mask %s (F11 test)", show ? "visible" : "hidden");
+            } else {
+                const bool flat = !diag::flatten_terrain_baked_lighting.load();
+                diag::flatten_terrain_baked_lighting = flat;
+                LOGR("mechassault: terrain baked lighting %s (F10 A/B test)", flat ? "flat" : "normal");
+            }
+        }
+        *result = 0;
+        return true;
+    }
+    if (key == VK_F9 && (message == WM_KEYDOWN || message == WM_KEYUP) &&
+        std::getenv("MECHASSAULT_TEST_CAMPAIGN")) {
+        if (message == WM_KEYDOWN && !(flags & (1u << 30)) && GameCameraActive() &&
+            !PauseMenuActive() && !pause_requested && !graphics_open && !controls_open && !diag::overlay_open.load()) {
+            campaign_test_open = !campaign_test_open;
+            if (campaign_test_open) {
+                ReleaseCursor();
+                keys.reset();
+                menu_taps.fill(0);
+            }
+        }
+        *result = 0;
+        return true;
+    }
+    if (campaign_test_open && (message == WM_KEYDOWN || message == WM_KEYUP)) {
+        if (message == WM_KEYDOWN && key == VK_ESCAPE) campaign_test_open = false;
+        *result = 0;
+        return true;
+    }
     if (controls_open && binding_to_edit && message == WM_KEYDOWN) {
         if (!(flags & (1u << 30))) {
             if (key == VK_ESCAPE) binding_to_edit = nullptr;
@@ -280,12 +332,15 @@ bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flag
     }
     if (message == WM_DESTROY) KillTimer(static_cast<HWND>(window), kMouseTimer);
     if (message == WM_KILLFOCUS || message == WM_DESTROY || (message == WM_ACTIVATEAPP && !key)) {
+        campaign_test_request = 0;
         binding_to_edit = nullptr;
         ReleaseCursor();
         keys.reset();
         menu_taps.fill(0);
         mouse_x = mouse_y = 0;
         ResetWheel();
+    } else if (message == WM_SETFOCUS || (message == WM_ACTIVATEAPP && key)) {
+        UpdateCursor(static_cast<HWND>(window));
     } else if (message == WM_KEYDOWN &&
                (key == VK_F7 || key == VK_F8 || ((controls_open || graphics_open) && key == VK_ESCAPE))) {
         if (!(flags & (1u << 30))) {
@@ -319,7 +374,7 @@ bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flag
         *result = 0;
         return true;
     } else if (message == WM_INPUT && GET_RAWINPUT_CODE_WPARAM(key) == RIM_INPUT &&
-               (binding_to_edit || (!controls_open && !graphics_open && !diag::overlay_open.load()))) {
+               (binding_to_edit || (!controls_open && !graphics_open && !campaign_test_open && !diag::overlay_open.load()))) {
         RAWINPUT input{};
         UINT size = sizeof(input);
         if (GetRawInputData(reinterpret_cast<HRAWINPUT>(flags), RID_INPUT, &input, &size,
@@ -336,7 +391,15 @@ bool HandleKeyboard(void* window, uint32_t message, uintptr_t key, intptr_t flag
                 }
                 return false;
             }
-            if (!(mouse.usFlags & MOUSE_MOVE_ABSOLUTE) && (!DirectMouseLook() || (cursor_locked && input.header.hDevice))) {
+            // Windows precision touchpads can report relative raw input with a null device handle.
+            if (!(mouse.usFlags & MOUSE_MOVE_ABSOLUTE) && (!DirectMouseLook() || cursor_locked)) {
+                if (!input.header.hDevice && (mouse.lLastX || mouse.lLastY)) {
+                    static bool logged_touchpad_input = false;
+                    if (!logged_touchpad_input) {
+                        LOGR("mechassault: accepted relative raw input with no device handle (precision touchpad)");
+                        logged_touchpad_input = true;
+                    }
+                }
                 mouse_x = int(std::clamp<int64_t>(int64_t(mouse_x) + mouse.lLastX, -2048, 2048));
                 mouse_y = int(std::clamp<int64_t>(int64_t(mouse_y) + mouse.lLastY, -2048, 2048));
             }
@@ -372,6 +435,8 @@ void ApplyKeyboard(int port, input::Pad& pad) {
         std::abs(int(pad.rx)) >= stick_activity || std::abs(int(pad.ry)) >= stick_activity) {
         mouse_pointer_active = false;
     }
+    // Keyboard and mouse keep the first Xbox controller port connected, including in overlays.
+    pad.connected = true;
     const bool right_edge = (pad.buttons & (1 << 3)) && !pad_menu_right;
     const bool accept_edge = pad.analog[0] && !pad_menu_accept;
     const bool back_edge = pad.analog[1] && !pad_menu_back;
@@ -397,19 +462,17 @@ void ApplyKeyboard(int port, input::Pad& pad) {
             return;
         }
     }
-    if (controls_open || graphics_open || diag::overlay_open.load()) {
+    if (controls_open || graphics_open || campaign_test_open || diag::overlay_open.load()) {
         keys.reset();
         menu_taps.fill(0);
         mouse_x = mouse_y = 0;
         ResetWheel();
-        if (controls_open || graphics_open) {
-            const bool connected = port == 0 || pad.connected;
+        if (controls_open || graphics_open || campaign_test_open) {
             pad = {};
-            pad.connected = connected;
+            pad.connected = true;
         }
         return;
     }
-    pad.connected = true;
     const auto now = GetTickCount64();
     auto navigation = keys;
     for (size_t i = 0; i < menu_taps.size(); ++i)
@@ -627,6 +690,8 @@ void DrawGraphics() {
                 : graphics_draft.cap == app::kFpsCapRefresh ? "Refresh rate" : "%d FPS";
             slider("Frame-rate cap", graphics_draft.cap, 0, 360, cap_format);
             slider("Brightness", graphics_draft.brightness, 50, 150, "%d%%");
+            slider("Midtones", graphics_draft.midtones, app::kMidtonesMin, app::kMidtonesMax, "%d%%");
+            slider("Field of view", graphics_draft.fov, app::kFovMin, app::kFovMax, "%d%%");
             if (ImGui::Button("Apply")) ApplyGraphics();
             ImGui::SameLine();
             if (ImGui::Button("Cancel")) graphics_open = false;
@@ -660,11 +725,65 @@ void DrawPauseGraphicsEntry() {
 
 void DrawSettings(double) {
     std::lock_guard lock(keys_mutex);
+    if (campaign_test_open) {
+        ImGui::SetNextWindowSize(ImVec2(390, 0), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Campaign Replay Test", &campaign_test_open, ImGuiWindowFlags_NoCollapse)) {
+            ImGui::Checkbox("Invulnerability", &campaign_test_draft.invulnerability);
+            ImGui::Checkbox("Level 3 weapons", &campaign_test_draft.max_weapons);
+            ImGui::Checkbox("Unlimited ammo", &campaign_test_draft.unlimited_ammo);
+            if (std::getenv("MECHASSAULT_TEST_TERRAIN_LIGHTING")) {
+                bool flat = diag::flatten_terrain_baked_lighting.load();
+                if (ImGui::Checkbox("Flat terrain lighting (F10)", &flat))
+                    diag::flatten_terrain_baked_lighting = flat;
+                bool mask = diag::show_terrain_material_mask.load();
+                if (ImGui::Checkbox("Show snow and rock mask (F11)", &mask))
+                    diag::show_terrain_material_mask = mask;
+                bool seam = diag::test_ice_seam_depth.load();
+                if (ImGui::Checkbox("Test ice seam depth offset", &seam))
+                    diag::test_ice_seam_depth = seam;
+                bool lightmap = diag::test_lightmap_copy_rgb.load();
+                if (ImGui::Checkbox("Test unshaded lightmap copy", &lightmap)) {
+                    diag::test_lightmap_copy_rgb = lightmap;
+                    LOGR("mechassault: unshaded lightmap copy test %s", lightmap ? "enabled" : "disabled");
+                }
+            }
+            const auto& applied = campaign_test_applied;
+            ImGui::Text("Last applied: %s%s%s%s",
+                        applied.invulnerability ? "Armor " : "", applied.max_weapons ? "Level 3 " : "",
+                        applied.unlimited_ammo ? "Unlimited ammo" : "",
+                        !applied.invulnerability && !applied.max_weapons && !applied.unlimited_ammo ? "None" : "");
+            ImGui::TextWrapped("Apply grants the selected options. Restart the mission to clear the test loadout.");
+            const auto& draft = campaign_test_draft;
+            ImGui::BeginDisabled(!draft.invulnerability && !draft.max_weapons && !draft.unlimited_ammo);
+            if (ImGui::Button("Apply and close")) {
+                campaign_test_pending = campaign_test_draft;
+                campaign_test_request = GetTickCount64();
+                campaign_test_open = false;
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::End();
+    }
     DrawControls();
     DrawGraphics();
     DrawPauseGraphicsEntry();
 }
 }  // namespace
+
+bool MechAssaultConsumeCampaignTestRequest(CampaignTestLoadout& loadout) {
+    std::lock_guard lock(keys_mutex);
+    if (!campaign_test_request) return false;
+    const bool recent = GetTickCount64() - campaign_test_request <= 500;
+    campaign_test_request = 0;
+    if (!recent || !GameCameraActive() || PauseMenuActive() || pause_requested) return false;
+    loadout = campaign_test_pending;
+    return true;
+}
+
+void MechAssaultReportCampaignTestLoadout(const CampaignTestLoadout& loadout) {
+    std::lock_guard lock(keys_mutex);
+    campaign_test_applied = loadout;
+}
 
 bool MechAssaultConsumeMouseLook(float& yaw, float& pitch) {
     if (!DirectMouseLook()) return false;

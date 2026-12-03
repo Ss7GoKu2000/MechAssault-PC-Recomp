@@ -40,6 +40,7 @@ Press **F1** to inspect audio and rendering options. Press **F2** to capture a f
 
 ![F1 diagnostics panel with fog tests, terrain lightmap views, and audio and draw-pass tabs](docs/screenshots/diagnostics.jpg)
 
+
 ## Play the private test build
 
 1. Extract the entire Windows ZIP into a writable folder, such as `Documents\MechAssault-PC`.
@@ -66,7 +67,8 @@ This is the hash of the executable **inside** the image. Renaming the ISO does n
 ### Display and diagnostics
 
 - The host reads `brightness_percent` from `settings.toml` beside the game executable. The range is 50–150 and the default is 100.
-- Open **Graphics** from the main menu's **Options** screen or select it below **Quit Mission** in Pause. In pause layouts with the separate Graphics button, press **Right** to focus it, then **Enter** or **A**. **F8** also opens the panel. Select **Apply** to preview changes. Confirm display-mode and size changes within 15 seconds to save them, or the previous settings return. **Restore defaults** stages the defaults for review before applying them.
+- **Midtones** in Graphics adjusts the display curve after the game's gamma ramp. The default is 100%. Increase it to make dark scene detail easier to see. The setting is stored as `midtones_percent`.
+- Open **Graphics** from the main menu's **Options** screen or select it below **Quit Mission** in Pause. In pause layouts with the separate Graphics button, press **Right** to focus it, then **Enter** or **A**. **F8** also opens the panel. Select **Apply** to preview changes. Confirm display-mode and size changes within 15 seconds to save them, or the previous settings return. **Restore defaults** stages the defaults for review before applying them. **Field of view** adjusts the 3D camera from 75% to 200% of the original framing.
 - On keyboard, use the arrow keys to navigate, **Enter** to confirm, and **Escape** or **Backspace** to go back. During a mission, **Escape** opens the pause menu. Movement defaults to **WASD**. Set `key_move_forward`, `key_move_backward`, `key_move_left`, and `key_move_right` in `settings.toml` to decimal Windows virtual-key codes. For letters, use the uppercase ASCII value, such as `87` for W. Restart the game after editing the file.
 - Press **F7** to open **Keyboard and Mouse**. Select a binding, then press a key or mouse button to assign it. Use **Clear** to unbind an action or **Restore defaults** to reset the panel. Closing the panel saves your bindings, mouse sensitivity, invert-Y, and wheel cycling preference.
 - During a mission, **left-click** fires the selected weapon. **1** selects energy, **2** selects ballistic, and **3** selects missiles. Scrolling in either direction advances the game's weapon cycle.
@@ -77,7 +79,7 @@ This is the hash of the executable **inside** the image. Renaming the ISO does n
 - To close the game, select **Exit** below **Options** on the main menu.
 
 - Native-aspect gameplay is enabled initially. **F6** toggles back to the original 4:3 gameplay view. Menus retain their original framing. Prerecorded movies fill 16:9 and wider displays with a proportional center crop.
-- **F1** opens the diagnostic overlay and starts the local audio trace. **F2** captures a frame while the overlay is open. Logs and captures are written beside the executable. Share them only after reviewing their contents.
+- **F1** opens the diagnostic overlay and starts the local audio trace. **F2** captures a frame, including during cutscenes with the overlay closed. Logs and captures are written beside the executable. Share them only after reviewing their contents.
 - The campaign was play-tested locally, including the briefing audio and road flicker fixes. Full campaign coverage, split-screen, and other revisions are outside this test build's verification.
 - To capture terrain data for a campaign crash, tick **Terrain crash diagnostics** in the launcher before playing. After a crash, keep `game/logs/game.log` and the newest dump in `game/CrashDumps` before restarting.
 - For startup issues, check `game/logs/game.log` and `game/logs/compile.log`. Keep `game/hdd` when moving the installation if you want to retain local saves. From the previous flat ZIP layout, copy `hdd` and `settings.toml` into the new installation's `game` folder.

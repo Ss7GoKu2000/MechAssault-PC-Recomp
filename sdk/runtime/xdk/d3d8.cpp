@@ -10,11 +10,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "app/app.h"
 #include "core/diag.h"
@@ -129,6 +132,16 @@ constexpr uint32_t kDevPush = XDK_CDevice_Push, kDevThreshold = XDK_CDevice_Push
 constexpr uint32_t kStageStates = XDK_TextureState_Stage, kStreamSize = XDK_Stream_Size;
 
 gpu::State g_state;
+// Guest light IDs are independent of the eight NV2A light slots.
+std::unordered_map<uint32_t, std::array<uint32_t, 26>> g_guest_lights;
+std::vector<uint32_t> g_active_light_ids;
+
+void CopyActiveLights() {
+    const size_t count = std::min(g_active_light_ids.size(), g_state.lights.size());
+    for (size_t slot = 0; slot < count; ++slot)
+        g_state.lights[slot] = g_guest_lights.at(g_active_light_ids[slot]);
+    g_state.light_enable = (1u << count) - 1u;
+}
 std::unique_ptr<gpu::Backend> g_backend;
 std::recursive_mutex g_lock;
 
@@ -382,6 +395,8 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     W32(kDevicePtr, kDevice);
     ScratchPush();
     g_state = gpu::State{};
+    g_guest_lights.clear();
+    g_active_light_ids.clear();
     gpu::MarkAllSimple();
     gpu::g_simple_tracked = true;
     SetFrameBuffers("CreateDevice", a[4]);
@@ -810,20 +825,50 @@ HLE_STDCALL(D3DDevice_SetMaterial, 1) {
     return 0;
 }
 
+static bool TraceGuestLights() {
+    static const bool enabled = std::getenv("MECHASSAULT_TRACE_GUEST_LIGHTS") != nullptr;
+    return enabled;
+}
+
 // the XDK keeps its own light lists, the renderer gets a copy
 HLE_WRAP(D3DDevice_SetLight, 2) {
     uint32_t i = a[0], l = a[1];
-    if (i < 8 && l) {
+    if (l) LOG_FIRST(48, "d3d: guest SetLight index %u type %u", i, R32(l));
+    if (l && TraceGuestLights()) {
+        static std::atomic_uint count{0};
+        if (count.fetch_add(1, std::memory_order_relaxed) < 256)
+            LOGR("d3d light trace: SetLight index %u type %u", i, R32(l));
+    }
+    if (l) {
         std::lock_guard<std::recursive_mutex> lock(g_lock);
-        std::memcpy(g_state.lights[i].data(), HostPtr(l), 26 * 4);
+        auto& light = g_guest_lights[i];
+        std::memcpy(light.data(), HostPtr(l), sizeof(light));
+        CopyActiveLights();
     }
 }
 HLE_WRAP(D3DDevice_LightEnable, 2) {
     uint32_t i = a[0], on = a[1];
-    if (i < 8) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
-        g_state.light_enable = on ? g_state.light_enable | 1u << i : g_state.light_enable & ~(1u << i);
+    LOG_FIRST(48, "d3d: guest LightEnable index %u enabled %u", i, on != 0);
+    if (TraceGuestLights()) {
+        static std::atomic_uint count{0};
+        if (count.fetch_add(1, std::memory_order_relaxed) < 256)
+            LOGR("d3d light trace: LightEnable index %u enabled %u", i, unsigned(on != 0));
     }
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::erase(g_active_light_ids, i);
+    if (on) {
+        auto [light, inserted] = g_guest_lights.try_emplace(i);
+        if (inserted) {
+            // The XDK enables an undefined light as a white directional light along +Z.
+            constexpr uint32_t one = std::bit_cast<uint32_t>(1.0f);
+            light->second[0] = 3;
+            light->second[1] = light->second[2] = light->second[3] = one;
+            light->second[18] = one;
+        }
+        // LightEnable moves the guest light to the head of the XDK list.
+        g_active_light_ids.insert(g_active_light_ids.begin(), i);
+    }
+    CopyActiveLights();
 }
 
 // resources in use
@@ -1402,6 +1447,8 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
 // are run, constants are stored, the rest is skipped
 void Walk(uint32_t end) {
     if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
+    constexpr uint32_t kLightEnableMask = 0x03BC;
+    constexpr uint32_t kSceneAmbientColor = 0x0A10;
     for (uint32_t p = g_walk; p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
@@ -1410,6 +1457,17 @@ void Walk(uint32_t end) {
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4;
             uint32_t v = R32(p);
+            if (m == kLightEnableMask && v) {
+                LOG_FIRST(48, "d3d: direct NV2A light mask 0x%X", v);
+                if (TraceGuestLights()) {
+                    static std::atomic_uint count{0};
+                    if (count.fetch_add(1, std::memory_order_relaxed) < 256)
+                        LOGR("d3d light trace: direct NV2A light mask 0x%X", v);
+                }
+            }
+            if (m >= kSceneAmbientColor && m < kSceneAmbientColor + 3 * sizeof(uint32_t))
+                LOG_FIRST(48, "d3d: direct NV2A scene ambient channel %u = %g",
+                          (m - kSceneAmbientColor) / 4, std::bit_cast<float>(v));
             ApplyVisibilityMethod(m, v);
             if (!ApplyConstant(m, v)) ApplyImmediate(m, v);
         }

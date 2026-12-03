@@ -128,7 +128,7 @@ bool CaptureOn() {
 }
 
 const char* kBlitHlsl = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; };
+cbuffer B : register(b1) { float4 uvrect; float4 opts; float displayExponent; };
 Texture2D img : register(t0);
 Texture2D lut : register(t1);
 SamplerState ls : register(s0);
@@ -149,6 +149,7 @@ float4 psmain(O i) : SV_Target {
         for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
     c /= n * n;
     if (opts.x > 0) c.rgb = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
+    if (displayExponent != 1) c.rgb = pow(saturate(c.rgb), displayExponent);
     c.rgb *= opts.w;
     return float4(c.rgb, opts.y > 0 ? c.a : 1);
 }
@@ -402,6 +403,7 @@ struct BlitOptions {
     float mul = 1;            // colour scale
     DXGI_FORMAT rtv = kBgra;  // the target's format
     bool over = false;        // premultiplied over the target, which keeps its alpha
+    float display_exponent = 1;
 };
 
 // Shrink's settings past the source and the size
@@ -448,6 +450,8 @@ struct UsedTarget {
 
 // a draw's shaders: what they are made from, their cache keys, the hashes Compile returned and the compiled blobs
 struct DrawShaders {
+    TerrainDebugView terrain_view = TerrainDebugView::Normal;
+    bool center_lightmap_copy = false;
     bool prog = false;  // a vertex program, else the fixed function pipeline
     bool quad = false;
     bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
@@ -586,12 +590,13 @@ private:
     void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, DrawConstants& c) const;
     uint8_t* UploadVertexConstants(const State& s);
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
-                         GuestExtent size, bool fit_hud, DrawConstants& c);
+                         GuestExtent size, bool fit_hud, bool skip_fog, DrawConstants& c);
     void FillTextureConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages, DrawConstants& c);
     void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages, DrawConstants& c);
     void CaptureDraw(const State& s, uint32_t prim, uint32_t count, const PsoKey& k, const DrawConstants& c,
                      const DrawTextures& stages);
     void CaptureTextures(const State& s, const DrawTextures& stages);
+    void CaptureBakeMesh(const State& s, const Assembled& a, bool terrain);
     void EndDrawCapture(const State& s, const Assembled& a, uint32_t count, const DrawConstants& c);
     void CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c);
     void CaptureShaders(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk);
@@ -640,7 +645,9 @@ private:
     void ApplySettings();
     ComPtr<ID3D12Resource> Shrink(ID3D12Resource* src, D3D12_RESOURCE_STATES& st, DXGI_FORMAT fmt, uint32_t w,
                                   uint32_t h, const ShrinkOptions& o = {});
-    bool ReadBack(ID3D12Resource* res, uint32_t w, uint32_t h, std::vector<uint8_t>& out);
+    bool ReadBack(ID3D12Resource* res, std::vector<uint8_t>& out, D3D12_SUBRESOURCE_FOOTPRINT* footprint = nullptr);
+    void SaveCaptureBitmap(const char* name, const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height);
+    void CaptureDepth(Target& target, const char* tag);
     void CapStep(const Surface& rt);
     // a resource CapSave shrinks to w x h and writes, in state *state, colour times mul
     struct CapImage {
@@ -770,6 +777,22 @@ private:
     bool capture_failed_ = false;
     uint32_t cap_i_ = 0;
     uint32_t cap_rt_ = 0;
+    bool cap_shadow_started_ = false;
+    uint32_t cap_last_projected_draw_ = 0;
+    bool cap_presented_ = false;
+    uint32_t ice_geometry_this_frame_ = 0;
+    uint32_t ice_geometry_previous_frame_ = 0;
+    bool ice_projection_this_frame_ = false;
+    bool ice_projection_previous_frame_ = false;
+    bool test_terrain_without_fog_ = false;
+    bool test_objects_without_fog_ = false;
+    bool test_view_space_fog_ = false;
+    bool test_center_lightmap_copy_ = false;
+    bool test_view_lightmap_only_ = false;
+    bool test_view_lightmap_coordinates_ = false;
+    bool test_smooth_lightmap_ = false;
+    bool capture_bake_mesh_ = false;
+    bool test_replace_lightmap_ = false;
     std::unordered_set<uint32_t> cap_seen_;
     std::unordered_set<uint64_t> cap_sh_;
     struct CapTex {
@@ -1441,8 +1464,8 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
     dev_->CreateShaderResourceView(lut_.Get(), &sv, Cpu(srv_heap_.Get(), slot + 1, srv_inc_));
     uint32_t si = EnsureBlitSamplers();
     Alloc cb = Upload(256, 256);
-    float c[8] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
-                  o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul};
+    float c[9] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
+                  o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul, o.display_exponent};
     std::memcpy(cb.cpu, c, sizeof(c));
     DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over), cb.gpu, slot, si);
 }
@@ -2217,7 +2240,7 @@ void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
         sh.ph = pit->second;
         return;
     }
-    sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_5_0", sh.ph);
+    sh.ps_code = Compile(PixelHlsl(pk, sh.terrain_view), "main", "ps_5_0", sh.ph);
     shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
 }
 
@@ -2538,14 +2561,14 @@ uint8_t* D3D12Backend::UploadVertexConstants(const State& s) {
 }
 
 void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
-                                   GuestExtent size, bool fit_hud, DrawConstants& c) {
+                                   GuestExtent size, bool fit_hud, bool skip_fog, DrawConstants& c) {
     // the extension edits the uploaded copy, so its draws always get their own
     bool same = !ext_ && last_vsc_gpu_ && !std::memcmp(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc));
     uint8_t* vsc = same ? nullptr : UploadVertexConstants(s);
     FillSurfaceConstants(s, size, c);
     // points: host pixels per console pixel, also keeps them off the far edge pull out of screen passes
     if (k.topo == uint32_t(Topology::Points)) c.surf[3] = TargetScale();
-    FillFogConstants(s, sh.prog, c);
+    if (!skip_fog) FillFogConstants(s, sh.prog, c);
     FillCombinerConstants(s, c);
     if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vsc), c.ext, bound_rt_, k.blend ? k.src : 1);
     FillDepthConstants(s, sh, k, c);
@@ -2556,9 +2579,19 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
         c.zparams[3] = ratio <= 1.0f ? 1.0f - ratio : 1.0f / ratio - 1.0f;
     }
     FillTextureConstants(s, sh, stages, c);
+    c.mat[4][2] = sh.center_lightmap_copy ? 0.5f : 0.0f;
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
+        if (test_view_space_fog_ && c.fog[3] != 0) {
+            // The XDK selects planar or radial fog generation for the fixed-function path.
+            c.mat[4][1] = s.rs[kRsRangeFogEnable] ? 2.0f : 1.0f;
+        }
+    } else if (!sh.prog && c.fog[3] != 0) {
+        // The XDK passthrough program uses input Z for an orthographic projection and reciprocal RHW otherwise.
+        const auto& projection = s.transforms[kTsProjection];
+        const bool z_fog = projection[3] == 0 && projection[7] == 0 && projection[11] == 0 && projection[15] == 1;
+        c.mat[4][1] = z_fog ? 1.0f : 2.0f;
     }
     if (!last_dc_gpu_ || std::memcmp(&last_dc_, &c, sizeof(c))) {
         Alloc dc = Upload(sizeof(DrawConstants), 256);
@@ -2590,6 +2623,75 @@ void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
 constexpr int kVsConstants = 192;
 constexpr int kVsConstantBias = 96;
 
+bool ReadBakeVertex(const Assembled& a, uint32_t reg, uint32_t vertex, float (&values)[3], unsigned components) {
+    if (!(a.regs & (1u << reg)) || vertex >= a.vertex_count) return false;
+    const auto& element = a.elements[reg];
+    const auto& buffer = a.buffers[element.buffer];
+    const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(element.format);
+    const unsigned available = format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4 :
+                               format == DXGI_FORMAT_R32G32B32_FLOAT ? 3 :
+                               format == DXGI_FORMAT_R32G32_FLOAT ? 2 : 0;
+    const size_t offset = size_t(vertex) * buffer.stride + element.offset;
+    if (!buffer.src || available < components || offset + components * sizeof(float) > buffer.bytes) return false;
+    std::memcpy(values, buffer.src + offset, components * sizeof(float));
+    return true;
+}
+
+void D3D12Backend::CaptureBakeMesh(const State& s, const Assembled& a, bool terrain) {
+    if (a.topology != Topology::Triangles) return;
+    struct BakeVertex { float pos[3]; float uv[3]; };
+    const uint32_t count = a.index_count ? a.index_count : a.draw_count;
+    std::vector<BakeVertex> vertices(count);
+    const auto& world = s.transforms[kTsWorld];
+    for (uint32_t i = 0; i < count; ++i) {
+        int64_t vertex = i;
+        if (a.index_count) {
+            uint32_t index = 0;
+            const size_t width = a.index16 ? sizeof(uint16_t) : sizeof(uint32_t);
+            std::memcpy(&index, static_cast<const uint8_t*>(a.index_src) + i * width, width);
+            vertex = int64_t(index) + a.base_vertex;
+        }
+        float pos[3];
+        auto& out = vertices[i];
+        if (vertex < 0 || vertex >= a.vertex_count ||
+            !ReadBakeVertex(a, 0, uint32_t(vertex), pos, 3) ||
+            (terrain && !ReadBakeVertex(a, 9, uint32_t(vertex), out.uv, 2))) return;
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            out.pos[axis] = pos[0] * world[axis] + pos[1] * world[4 + axis] +
+                            pos[2] * world[8 + axis] + world[12 + axis];
+            if (!std::isfinite(out.pos[axis])) return;
+        }
+        if (terrain && (!std::isfinite(out.uv[0]) || !std::isfinite(out.uv[1]))) return;
+    }
+    const wchar_t* name = terrain ? L"terrain-bake.obj" : L"shadow-candidates.obj";
+    FILE* file = _wfopen((cap_dir_ / name).c_str(), L"a");
+    if (!file) {
+        std::fputs("     terrain bake: could not open OBJ\n", cap_);
+        return;
+    }
+    fprintf(file, "o %s_%u\n", terrain ? "Terrain" : "Caster", cap_i_);
+    for (const auto& v : vertices) {
+        // OBJ uses the same Y-up convention. Reflect Z to convert to a right-handed basis.
+        fprintf(file, "v %.9g %.9g %.9g\n", v.pos[0], v.pos[1], -v.pos[2]);
+        if (terrain) fprintf(file, "vt %.9g %.9g\n", v.uv[0], 1.0f - v.uv[1]);
+    }
+    const int end = int(count);
+    for (int i = 0; i + 2 < end; i += a.strip ? 1 : 3) {
+        const auto& p = vertices[i].pos;
+        const auto& q = vertices[i + 1].pos;
+        const auto& r = vertices[i + 2].pos;
+        const float x = q[0] - p[0], y = q[1] - p[1], z = q[2] - p[2];
+        const float u = r[0] - p[0], v = r[1] - p[1], w = r[2] - p[2];
+        if (y * w == z * v && z * u == x * w && x * v == y * u) continue;
+        int b = i + 1, c = i + 2;
+        if (terrain ? x * w - z * u < 0 : !(a.strip && (i & 1))) std::swap(b, c);
+        const int first = i - end, second = b - end, third = c - end;
+        if (terrain) fprintf(file, "f %d/%d %d/%d %d/%d\n", first, first, second, second, third, third);
+        else fprintf(file, "f %d %d %d\n", first, second, third);
+    }
+    fclose(file);
+}
+
 void D3D12Backend::CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c) {
     fprintf(cap_, "\n     verts");
     uint32_t n = 0;
@@ -2598,6 +2700,36 @@ void D3D12Backend::CaptureInputs(const State& s, const Assembled& a, const DrawC
         fprintf(cap_, " [");
         for (uint32_t k = 0; k < n * 4; k++) fprintf(cap_, " %g", a.vertices[v * n * 4 + k]);
         fprintf(cap_, " ]");
+    }
+    if (a.vertices.empty() && a.pretransformed) {
+        // Raw XYZRHW draws bypass the converted float array.
+        for (unsigned reg : {0u, 9u}) {
+            if (!(a.regs & (1u << reg))) continue;
+            const auto& element = a.elements[reg];
+            const auto& buffer = a.buffers[element.buffer];
+            const unsigned components = element.format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4 :
+                                        element.format == DXGI_FORMAT_R32G32_FLOAT ? 2 : 0;
+            if (!components || !buffer.src) continue;
+            fprintf(cap_, "\n     raw v%u", reg);
+            const uint32_t count = a.index_count ? a.index_count : a.draw_count;
+            for (uint32_t i = 0; i < std::min(6u, count); ++i) {
+                int64_t vertex = i;
+                if (a.index_count) {
+                    uint32_t index = 0;
+                    const size_t width = a.index16 ? sizeof(uint16_t) : sizeof(uint32_t);
+                    std::memcpy(&index, static_cast<const uint8_t*>(a.index_src) + i * width, width);
+                    vertex = int64_t(index) + a.base_vertex;
+                }
+                if (vertex < 0 || vertex >= a.vertex_count) break;
+                const size_t offset = size_t(vertex) * buffer.stride + element.offset;
+                if (offset + components * sizeof(float) > buffer.bytes) break;
+                float values[4];
+                std::memcpy(values, buffer.src + offset, components * sizeof(float));
+                std::fputs(" [", cap_);
+                for (unsigned k = 0; k < components; ++k) fprintf(cap_, " %g", values[k]);
+                std::fputs(" ]", cap_);
+            }
+        }
     }
     for (int r = 0; r < kVsConstants; r++) {
         const auto& v = s.vsc[r];
@@ -2644,7 +2776,7 @@ void D3D12Backend::CaptureShader(const char* kind, uint64_t key, const std::stri
 void D3D12Backend::CaptureShaders(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk) {
     std::string src = ReversedDepthHlsl(VertexHlsl(s, a, sh));
     CaptureShader("vs", sh.vkey, sh.quad ? QuadHlsl(std::move(src)) : src);
-    CaptureShader("ps", sh.pkey, PixelHlsl(pk));
+    CaptureShader("ps", sh.pkey, PixelHlsl(pk, sh.terrain_view));
 }
 
 D3D12_SRV_DIMENSION NullViewDimension(uint8_t kind) {
@@ -2934,6 +3066,47 @@ State SpriteStageZero(const State& s) {
     return moved;
 }
 
+// Index order distinguishes the intact wall and each cinematic piece even when the vertex buffer is rebased.
+uint32_t IceGeometry(const uint8_t* indices, uint32_t count) {
+    struct Mesh {
+        uint32_t index_count;
+        uint64_t index_signature;
+    };
+    constexpr Mesh meshes[] = {
+        {987, 0xBC8DF738EFDBD346ull},  // IceWall.geomFace
+        {144, 0x8654BB4B54C86927ull},  // FinalChunk01 through FinalChunk10
+        {162, 0xA3E7B43999A82077ull},
+        {204, 0xB144246102E6E606ull},
+        {18,  0xAD94912E26BC5867ull},
+        {174, 0x6AC6B56865A2E370ull},
+        {156, 0x82C10CA0BEA721C1ull},
+        {48,  0x7A3F704D319D8479ull},
+        {150, 0x819BB336DC9343EEull},
+        {138, 0x003E7BE037C8BFE8ull},
+        {120, 0xC32C6C83202E99F1ull},
+    };
+    const auto* mesh = std::find_if(std::begin(meshes), std::end(meshes),
+                                   [count](const Mesh& item) { return item.index_count == count; });
+    if (!indices || mesh == std::end(meshes)) return 0;
+    const auto index = [indices](uint32_t i) {
+        return uint32_t(indices[2 * i]) | (uint32_t(indices[2 * i + 1]) << 8);
+    };
+    uint32_t first = index(0);
+    for (uint32_t i = 1; i < count; ++i) first = std::min(first, index(i));
+    uint64_t signature = 1469598103934665603ull;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t relative = index(i) - first;
+        signature = (signature ^ (relative & 255)) * 1099511628211ull;
+        signature = (signature ^ (relative >> 8)) * 1099511628211ull;
+    }
+    return signature == mesh->index_signature ? 1u << (mesh - std::begin(meshes)) : 0;
+}
+
+bool TraceIceTransition() {
+    static const bool enabled = std::getenv("MECHASSAULT_TRACE_ICE_TRANSITION") != nullptr;
+    return enabled;
+}
+
 void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (SpriteOnStage3(s, prim)) {
         Draw(SpriteStageZero(s), prim, start, count, indices);
@@ -2952,6 +3125,28 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (!BindTargets(s)) return;
     if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed) && !BindTargets(s)) return;
 
+    const char* ice_pass = nullptr;
+    Target* ice_color = nullptr;
+    Target* ice_depth = nullptr;
+    if (cap_ && bound_rt_ && bound_ds_ && prim == 5 && s.vs_handle == 0x112 && !s.ps &&
+        (count == 540 || count == 84) && s.textures[0] && !s.textures[1] && !s.textures[2] && !s.textures[3]) {
+        TextureDesc ice;
+        if (Describe(s.textures[0], ice)) {
+            if (count == 540 && ice.format == 0xC && ice.width == 256 && ice.height == 256)
+                ice_pass = "ice_opaque";
+            else if (count == 84 && ice.format == 0xF && ice.width == 128 && ice.height == 128)
+                ice_pass = "ice_cracks";
+        }
+        if (ice_pass) {
+            ice_color = bound_rt_;
+            ice_depth = bound_ds_;
+            fprintf(cap_, "     before draw %04u: %s\n", cap_i_, ice_pass);
+            Capture(*ice_color, "ice_before", ice_color->range);
+            CaptureDepth(*ice_depth, "ice_before");
+            if (!BindTargets(s)) return;
+        }
+    }
+
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
@@ -2964,18 +3159,73 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
     sh.pkey = Hash(&pk, sizeof(pk));
+    const bool show_terrain_mask = diag::show_terrain_material_mask.load(std::memory_order_relaxed);
+    const bool test_ice_seam_depth = diag::test_ice_seam_depth.load(std::memory_order_relaxed);
+    const bool campaign_terrain = prim == 6 && s.vs_handle == 0x212 && pk.programmable &&
+                                  (pk.count & 0xFF) == 6 && stages.rt[3];
+    constexpr uint32_t kModulate2x = 5;
+    bool offset_ice_seam = false;
+    // The campaign terrain combiner adds the projected map in stage 3 to vertex lighting.
+    if (campaign_terrain) {
+        if (test_view_lightmap_coordinates_)
+            sh.terrain_view = TerrainDebugView::LightmapCoordinates;
+        else if (test_view_lightmap_only_)
+            sh.terrain_view = TerrainDebugView::LightmapOnly;
+        else if (show_terrain_mask)
+            sh.terrain_view = TerrainDebugView::MaterialMask;
+        else if (diag::flatten_terrain_baked_lighting.load(std::memory_order_relaxed))
+            sh.terrain_view = TerrainDebugView::FlatLighting;
+        else if (test_smooth_lightmap_)
+            sh.terrain_view = TerrainDebugView::SmoothLightmap;
+    } else if ((show_terrain_mask || (test_ice_seam_depth && count == 6)) &&
+               prim == 5 && s.vs_handle == 0x112 && !s.ps && (count == 6 || count == 987) &&
+               s.textures[0] && s.textures[1] && !s.textures[2] && !s.textures[3] && s.rs[kRsZEnable] &&
+               SimpleState(s, kMZWriteEnable) && !SimpleState(s, kMBlendEnable)) {
+        // The earlier ice material draws cover the patch before the main terrain strips run.
+        TextureDesc base, detail;
+        if (Describe(s.textures[0], base) && base.format == 0xF && base.width == 256 && base.height == 256 &&
+            Describe(s.textures[1], detail) && detail.format == 0xC && detail.width == 128 && detail.height == 128) {
+            if (show_terrain_mask)
+                sh.terrain_view = count == 6 ? TerrainDebugView::SeamQuad : TerrainDebugView::SeamMesh;
+            offset_ice_seam = test_ice_seam_depth && count == 6;
+        }
+    }
+    const bool unshaded_lightmap = diag::test_lightmap_copy_rgb.load(std::memory_order_relaxed);
+    if ((unshaded_lightmap || test_center_lightmap_copy_) && a.pretransformed && prim == 5 && count == 6 &&
+        s.vs_handle == 0x144 && !pk.programmable && pk.ff[0][0] == kModulate2x && pk.ff[1][0] <= 1 &&
+        !bound_ds_ &&
+        bound_rt_ && bound_rt_->gw == 256 && bound_rt_->gh == 256 &&
+        s.textures[0] && stages.res[0] && !stages.rt[0] &&
+        SimpleState(s, kMBlendEnable) && SimpleState(s, kMSrcBlend) == 0x302 &&
+        SimpleState(s, kMDestBlend) == 0x303) {
+        TextureDesc source;
+        if (Describe(s.textures[0], source) && source.format == 6 && source.width == 256 && source.height == 256) {
+            sh.center_lightmap_copy = test_center_lightmap_copy_;
+            if (unshaded_lightmap) sh.terrain_view = TerrainDebugView::UnshadedLightmapCopy;
+        }
+    }
+    if (sh.terrain_view != TerrainDebugView::Normal) {
+        const auto view = static_cast<uint32_t>(sh.terrain_view);
+        sh.pkey = Hash(&view, sizeof(view), sh.pkey);
+    }
     EnsurePixelShader(pk, sh);
     if (!sh.vs_code || !sh.ps_code) return;
 
     // pipeline
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
+    offset_ice_seam = offset_ice_seam && k.zen && k.zfunc == 0x203 && !OffsetsPolygons(s, a.topology);
+    if (offset_ice_seam) {
+        // Reversed depth: move the quad slightly away so nearly coplanar terrain wins.
+        k.zbias = -1024;
+        k.zbias_clamp = -1.0f / 65536.0f;
+    }
     k.sprite = sh.sprite;
     using Test = diag::ProjectedDarkeningTest;
     const Test darkening_test = diag::projected_darkening_test.load(std::memory_order_relaxed);
     bool projected_darkening = false;
     // Match the road capture and leave visibility-query draws intact.
-    if (darkening_test != Test::Off &&
+    if ((cap_ || darkening_test != Test::Off || TraceIceTransition()) &&
         k.blend && k.src == kBlendDestColor && k.dst == 0x300 && k.zen && k.zfunc == 0x203 && !k.zwrite &&
         s.simple[kMCountEnable >> 2] == 0 && sh.prog && !s.ps && prim == 5 &&
         stages.rt[0] && s.textures[0] && !s.textures[1] && !s.textures[2] && !s.textures[3]) {
@@ -2991,6 +3241,47 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         k.zslope += 0.5f;
         k.zbias_clamp = 1.0f / 65536.0f;
     }
+    const bool capture_projection_draw = cap_ && projected_darkening && draw_rt_ && !cap_shadow_started_;
+    const bool capture_projection_group_end = cap_ && cap_last_projected_draw_ &&
+                                              cap_i_ == cap_last_projected_draw_ && !projected_darkening &&
+                                              draw_rt_ && draw_rt_->data == cap_rt_;
+    // The Mission10 waterfall model uses 237 indices for Top.geomFace and 987 for IceWall.geomFace.
+    const char* projection_piece = cap_ && projected_darkening && draw_rt_ && count == 237 ? "ice_wall_top_projection" :
+                                   cap_ && projected_darkening && draw_rt_ && count == 987 ? "ice_wall_projection" :
+                                   nullptr;
+    if (capture_projection_draw || capture_projection_group_end || projection_piece) {
+        if (capture_projection_draw) {
+            cap_shadow_started_ = true;
+            Capture(*draw_rt_, "before_first_projected_draw", draw_rt_->range);
+        }
+        if (capture_projection_group_end)
+            Capture(*draw_rt_, "after_projected_group", draw_rt_->range);
+        if (projection_piece) {
+            fprintf(cap_, "     before draw %04u: %s\n", cap_i_, projection_piece);
+            Capture(*draw_rt_, "before_projection_piece", draw_rt_->range);
+        }
+        if (!BindTargets(s)) return;
+        stages = {};
+        if (!BindStageTexturesAndTargets(s, stages)) return;
+    }
+    bool replaced_lightmap = false;
+    TextureDesc lightmap;
+    if (campaign_terrain && test_replace_lightmap_ && texturedumper::Replacing() && stages.res[3] &&
+        Describe(s.textures[3], lightmap) && lightmap.width == 256 && lightmap.height == 256) {
+        // Reserved texture-pack key for the manually selected terrain test image.
+        constexpr uint64_t kTerrainTestImage = 0x4d414c4d54455354ull;
+        Tex replacement{};
+        replacement.pack_key = kTerrainTestImage;
+        LatchPackImage(replacement);
+        if (replacement.swap) {
+            stages.res[3] = replacement.swap->res.Get();
+            stages.sv[3].Format = replacement.swap->fmt;
+            stages.sv[3].Texture2D.MipLevels = replacement.swap->levels;
+            replaced_lightmap = true;
+            LOG_FIRST(1, "terrain lightmap: test override bound");
+        }
+    }
+    if (!projected_darkening) cap_last_projected_draw_ = 0;
     ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
     if (!pso) return;
     if (ext_) binds_ = {};  // the extension may set anything
@@ -3006,12 +3297,98 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         wide_scene_target_ = draw_rt_->data;
     const bool full_width_overlay = wide_scene_target_ && draw_rt_ && draw_rt_->data == wide_scene_target_ &&
                                     FullWidthOverlay(a, sh.prog, size.w);
-    UploadConstants(s, sh, k, stages, size, a.pretransformed && !full_width_overlay, c);
+    const bool lit_opaque_object = sh.fixed_transform && (sh.fk.light & 1) && k.zen && k.zwrite &&
+                                   !k.blend && stages.res[0];
+    const bool skip_fog = (campaign_terrain && test_terrain_without_fog_) ||
+                          (lit_opaque_object && test_objects_without_fog_);
+    UploadConstants(s, sh, k, stages, size, a.pretransformed && !full_width_overlay, skip_fog, c);
     if (ext_) binds_ = {};
 
     if (cap_) {
         CaptureDraw(s, prim, count, k, c, stages);
+        if (capture_bake_mesh_ && sh.fixed_transform && k.zen && k.zwrite && !k.blend && stages.res[0])
+            CaptureBakeMesh(s, a, campaign_terrain);
         EndDrawCapture(s, a, count, c);
+        if (replaced_lightmap) std::fputs("     test: replacement terrain lightmap bound\n", cap_);
+        if (a.pretransformed && !sh.prog && c.fog[3] != 0)
+            fprintf(cap_, "     passthrough fog: %s, start %g end %g mode %g\n",
+                    c.mat[4][1] == 1 ? "Z" : "W", c.fog[0], c.fog[1], c.fog[3]);
+        if (campaign_terrain) {
+            fprintf(cap_, "     terrain fog: guest enable %u range %u, effective start %g end %g density %g mode %.0f, RGB %g %g %g\n",
+                    s.rs[kRsFogEnable], s.rs[kRsRangeFogEnable], c.fog[0], c.fog[1], c.fog[2], c.fog[3],
+                    c.fog_color[0], c.fog_color[1], c.fog_color[2]);
+            fprintf(cap_, "     terrain lighting: light mask 0x%X ambient %g %g %g material ambient %g %g %g emissive %g %g %g%s\n",
+                    unsigned(s.light_enable), c.amb[0], c.amb[1], c.amb[2], c.mat[1][0], c.mat[1][1], c.mat[1][2],
+                    c.mat[3][0], c.mat[3][1], c.mat[3][2], test_terrain_without_fog_ ? " (fog bypass test)" : "");
+        }
+        if (sh.fixed_transform && c.fog[3] != 0 && (campaign_terrain || lit_opaque_object)) {
+            const auto& projection = s.transforms[kTsProjection];
+            const char* distance = c.mat[4][1] == 2 ? "radial view" :
+                                   c.mat[4][1] == 1 ? "absolute view Z" : "absolute clip Z";
+            fprintf(cap_, "     fixed fog distance: %s, guest range %u, projection Z column [%g %g %g %g]\n",
+                    distance, s.rs[kRsRangeFogEnable], projection[2], projection[6],
+                    projection[10], projection[14]);
+        }
+        if (lit_opaque_object) {
+            fprintf(cap_, "     fixed lighting: flags %X lights %X types %X material diffuse %g %g %g "
+                         "ambient %g %g %g emissive %g %g %g scene ambient %g %g %g fog %g..%g mode %g%s\n",
+                    sh.fk.light, s.light_enable, sh.fk.types, c.mat[0][0], c.mat[0][1], c.mat[0][2],
+                    c.mat[1][0], c.mat[1][1], c.mat[1][2], c.mat[3][0], c.mat[3][1], c.mat[3][2],
+                    c.amb[0], c.amb[1], c.amb[2], c.fog[0], c.fog[1], c.fog[3],
+                    test_objects_without_fog_ ? " (object fog bypass test)" : "");
+            if (capture_bake_mesh_) {
+                for (size_t slot = 0; slot < s.lights.size(); ++slot) {
+                    const auto& light = s.lights[slot];
+                    if (!(s.light_enable & (1u << slot)) || light[0] != 3) continue;
+                    fprintf(cap_, "     bake directional light: %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+                            Bits(light[kLightDirection]), Bits(light[kLightDirection + 1]), Bits(light[kLightDirection + 2]),
+                            Bits(light[kLightDiffuse]), Bits(light[kLightDiffuse + 1]), Bits(light[kLightDiffuse + 2]),
+                            c.amb[0] + Bits(light[kLightAmbient]), c.amb[1] + Bits(light[kLightAmbient + 1]),
+                            c.amb[2] + Bits(light[kLightAmbient + 2]));
+                }
+            }
+            // The matrices are stored transposed for HLSL; their fourth column is the object origin.
+            const float w = c.wvp[15];
+            if (w > 0) {
+                fprintf(cap_, "     object origin guest pixel %.1f %.1f view z %.4g\n",
+                        (c.wvp[3] / w + 1) * size.w * 0.5f,
+                        (1 - c.wvp[7] / w) * size.h * 0.5f, c.wv[11]);
+            }
+            fprintf(cap_, "     object shaders vs_%016llX.hlsl ps_%016llX.hlsl\n",
+                    static_cast<unsigned long long>(sh.vkey), static_cast<unsigned long long>(sh.pkey));
+        }
+        if (offset_ice_seam) std::fputs("     test: bounded depth offset applied to ice seam quad\n", cap_);
+        if (sh.center_lightmap_copy) std::fputs("     test: centered lightmap copy samples\n", cap_);
+        if (sh.terrain_view == TerrainDebugView::UnshadedLightmapCopy)
+            std::fputs("     test: copied lightmap source RGB without copy shading\n", cap_);
+        if (sh.terrain_view == TerrainDebugView::SmoothLightmap)
+            std::fputs("     test: smoothed magnified terrain lightmap\n", cap_);
+        if (sh.terrain_view == TerrainDebugView::LightmapCoordinates)
+            std::fputs("     test: terrain displays lightmap texel coordinates\n", cap_);
+        if (sh.terrain_view == TerrainDebugView::LightmapOnly)
+            std::fputs("     test: terrain displays sampled lightmap RGB\n", cap_);
+        if (sh.terrain_view == TerrainDebugView::FlatLighting)
+            std::fputs("     F10 terrain baked lighting flattened\n", cap_);
+        if (sh.terrain_view == TerrainDebugView::MaterialMask)
+            std::fputs("     F11 terrain material mask displayed\n", cap_);
+        if (sh.terrain_view == TerrainDebugView::SeamQuad || sh.terrain_view == TerrainDebugView::SeamMesh)
+            fprintf(cap_, "     F11 highlighted possible seam draw (%u indices)\n", count);
+        if (projected_darkening || (prim == 5 && count == 237 && s.vs_handle == 0x112)) {
+            fprintf(cap_, "     fog %u mode %.0f rgb %.3f %.3f %.3f\n", s.rs[kRsFogEnable], c.fog[3],
+                    c.fog_color[0], c.fog_color[1], c.fog_color[2]);
+        }
+        if (campaign_terrain || projected_darkening || (prim == 5 && count == 237 && s.vs_handle == 0x112)) {
+            const bool fixed = !sh.prog;
+            const bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+            for (int i = 0; i < 4; ++i) {
+                if (!stages.res[i]) continue;
+                const auto sampler = StageSampler(s, i, stages, clamp, fixed, app::Get().aniso);
+                const auto texture = stages.res[i]->GetDesc();
+                fprintf(cap_, "     t%d host %llux%u mip_levels %u filter 0x%X lod %g..%g bias %g\n",
+                        i, (unsigned long long)texture.Width, texture.Height, unsigned(texture.MipLevels),
+                        unsigned(sampler.Filter), sampler.MinLOD, sampler.MaxLOD, sampler.MipLODBias);
+            }
+        }
         if (full_width_overlay) std::fputs("     fullscreen overlay kept at output width\n", cap_);
         CaptureShaders(s, a, sh, pk);
     }
@@ -3028,6 +3405,12 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             observed_passes_[observed_pass_count_++] = pass;
     }
 
+    // Mission10's IceWall.geomFace has 987 indices. Keep this A/B test opt-in.
+    static const bool skip_ice_wall_projection = std::getenv("MECHASSAULT_TEST_ICE_WALL_SHADOW") != nullptr;
+    if (projected_darkening && darkening_test != Test::Off && skip_ice_wall_projection && count == 987) {
+        if (cap_) std::fputs("     skipped 987-index ice wall shadow for A/B test\n", cap_);
+        return;
+    }
     if (projected_darkening && darkening_test == Test::SkipDraws) {
         ++skipped_darkening_draws_;
         if (cap_) std::fputs("     skipped by F4 projected darkening test\n", cap_);
@@ -3047,6 +3430,31 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     uint32_t query = BeginCountedDraw(s);
     DrawGeometry(a);
     EndCountedDraw(query);
+
+    if ((cap_ || TraceIceTransition()) && prim == 5) {
+        const uint32_t geometry = IceGeometry(indices, count);
+        if (projected_darkening)
+            ice_projection_this_frame_ |= (geometry & 1u) != 0;
+        else
+            ice_geometry_this_frame_ |= geometry;
+        if (cap_ && geometry)
+            fprintf(cap_, "     authored ice %s mask 0x%03X\n",
+                    projected_darkening ? "projection" : "geometry", geometry);
+    }
+
+    if (capture_projection_draw)
+        Capture(*draw_rt_, "after_first_projected_draw", draw_rt_->range);
+    if (cap_ && projected_darkening && draw_rt_) cap_last_projected_draw_ = cap_i_;
+    if (projection_piece) {
+        fprintf(cap_, "     after draw %04u: %s\n", cap_i_ - 1, projection_piece);
+        Capture(*draw_rt_, projection_piece, draw_rt_->range);
+    }
+
+    if (ice_pass) {
+        fprintf(cap_, "     after draw %04u: %s\n", cap_i_ - 1, ice_pass);
+        Capture(*ice_color, ice_pass, ice_color->range);
+        CaptureDepth(*ice_depth, ice_pass);
+    }
 }
 
 // a guest rect scaled to the target and clamped to it
@@ -3137,6 +3545,18 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
     }
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
+    if (cap_ && cap_shadow_started_ && (flags & kClearStencil) && !(flags & kClearTarget)) {
+        const auto scene = targets_.find(TargetMapKey(cap_rt_, false));
+        if (scene != targets_.end()) Capture(scene->second, "before_stencil_clear", scene->second.range);
+        cap_shadow_started_ = false;
+    }
+    if (cap_ && ds && (flags & kClearZ) && !(flags & kClearTarget)) {
+        const auto scene = targets_.find(TargetMapKey(cap_rt_, false));
+        if (scene != targets_.end() && scene->second.gw == ds->gw && scene->second.gh == ds->gh) {
+            Capture(scene->second, "before_depth_clear", scene->second.range);
+            CaptureDepth(*ds, "before_depth_clear");
+        }
+    }
     uint32_t gw;
     uint32_t gh;
     SurfaceSize(rt ? s.rt : s.zs, gw, gh);
@@ -3374,8 +3794,15 @@ void D3D12Backend::StartCapture(const std::filesystem::path& directory) {
     cap_dir_ = std::filesystem::weakly_canonical(app::ExeDir() / directory / stamp, ec);
     std::filesystem::create_directories(cap_dir_, ec);
     cap_ = _wfopen((cap_dir_ / "frame.txt").c_str(), L"w");
+    if (cap_ && capture_bake_mesh_) {
+        std::lock_guard lock(diag::terrain_grid_export_lock);
+        diag::terrain_grid_export_path = cap_dir_ / "terrain-grid.dat";
+        diag::terrain_grid_export_pending.store(true, std::memory_order_relaxed);
+    }
     capture_failed_ = !cap_;
     cap_i_ = cap_rt_ = 0;
+    cap_shadow_started_ = false;
+    cap_last_projected_draw_ = 0;
     cap_seen_.clear();
     cap_sh_.clear();
 }
@@ -3437,7 +3864,9 @@ void D3D12Backend::BlitFrame(Target& t) {
     cl_->RSSetScissorRects(1, &scissor);
     binds_ = {};
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_, .mul = app::ReadGraphics().brightness / 100.0f});
+    const auto graphics = app::ReadGraphics();
+    Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_, .mul = graphics.brightness / 100.0f,
+                                .display_exponent = 100.0f / graphics.midtones});
 }
 
 void D3D12Backend::RenderUi() {
@@ -3456,6 +3885,15 @@ void D3D12Backend::RenderUi() {
             const Test test = diag::projected_darkening_test.load();
             ImGui::Text("F4: skip darkening %s (%u draws skipped)",
                         test == Test::SkipDraws ? "ON" : "OFF", skipped_darkening_draws_);
+            ImGui::Checkbox("Bypass campaign terrain fog", &test_terrain_without_fog_);
+            ImGui::Checkbox("Bypass fog on opaque lit objects", &test_objects_without_fog_);
+            ImGui::Checkbox("Test Xbox view-space fog distance", &test_view_space_fog_);
+            ImGui::Checkbox("Test centered lightmap copy samples", &test_center_lightmap_copy_);
+            ImGui::Checkbox("Show terrain lightmap only", &test_view_lightmap_only_);
+            ImGui::Checkbox("Show terrain lightmap coordinates", &test_view_lightmap_coordinates_);
+            ImGui::Checkbox("Test baked terrain lightmap smoothing", &test_smooth_lightmap_);
+            ImGui::Checkbox("Include terrain bake meshes in F2 capture", &capture_bake_mesh_);
+            ImGui::Checkbox("Test Going Down Hard lightmap override", &test_replace_lightmap_);
             ImGui::Text("F5: bounded darkening depth bias %s (%u draws affected)",
                         test == Test::BiasDepth ? "ON" : "OFF", depth_biased_draws_);
             if (capture_failed_) ImGui::TextWrapped("Could not write capture: %s", cap_dir_.string().c_str());
@@ -3506,6 +3944,19 @@ void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
     cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     if (t) BlitFrame(*t);
+    if (cap_presented_) {
+        Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        std::vector<uint8_t> pixels;
+        if (ReadBack(bb_[bi].Get(), pixels)) SaveCaptureBitmap("presented", pixels, bb_w_, bb_h_);
+        if (FILE* log = _wfopen((cap_dir_ / "frame.txt").c_str(), L"a")) {
+            const auto graphics = app::ReadGraphics();
+            fprintf(log, "\nPresented gamma_ramp %u brightness %u%% midtones %u%% output %ux%u\n", unsigned(gamma_),
+                    unsigned(graphics.brightness), unsigned(graphics.midtones), bb_w_, bb_h_);
+            fclose(log);
+        }
+        Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+    }
     RenderUi();
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
 }
@@ -3594,13 +4045,18 @@ void LogPerf() {
 
 void D3D12Backend::Present(const Surface& front) {
     PerfScope perf_present{g_perf.present};
-    if (cap_) {
-        FinishCapture(front);
-    } else if (diag::overlay_capture.exchange(false)) {
-        StartCapture(diag::CaptureDir().empty() ? std::filesystem::path("Diagnostics") : diag::CaptureDir());
-    } else if (g_capture.exchange(false) && CaptureOn()) {
-        StartCapture(diag::CaptureDir());
+    if (TraceIceTransition() && (ice_geometry_this_frame_ != ice_geometry_previous_frame_ ||
+                                 ice_projection_this_frame_ != ice_projection_previous_frame_)) {
+        LOGR("d3d12: ice wall transition frame %llu intact %u cinematic chunks 0x%03X projection %u",
+             static_cast<unsigned long long>(frame_), ice_geometry_this_frame_ & 1, ice_geometry_this_frame_ >> 1,
+             unsigned(ice_projection_this_frame_));
     }
+    ice_geometry_previous_frame_ = ice_geometry_this_frame_;
+    ice_geometry_this_frame_ = 0;
+    ice_projection_previous_frame_ = ice_projection_this_frame_;
+    ice_projection_this_frame_ = false;
+    cap_presented_ = cap_ != nullptr;
+    if (cap_presented_) FinishCapture(front);
     ResizeSwap();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
@@ -3610,6 +4066,11 @@ void D3D12Backend::Present(const Surface& front) {
 
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
     DrawFrame(t, bi);
+    if (!cap_presented_ && diag::overlay_capture.exchange(false)) {
+        StartCapture(diag::CaptureDir().empty() ? std::filesystem::path("Diagnostics") : diag::CaptureDir());
+    } else if (!cap_presented_ && g_capture.exchange(false) && CaptureOn()) {
+        StartCapture(diag::CaptureDir());
+    }
     wide_scene_target_ = 0;
     observed_pass_count_ = 0;
     skipped_darkening_draws_ = 0;
@@ -3687,7 +4148,7 @@ void D3D12Backend::Sync(uint32_t data, uint32_t) {
     CopySource src = PrepareCopySource(t, {});
     if (!src.res) return;
     std::vector<uint8_t> px;
-    if (!ReadBack(src.res, t.gw, t.gh, px)) return;
+    if (!ReadBack(src.res, px)) return;
     // color targets are 32 bit linear in guest memory, the pitch rounds to 64 bytes
     uint32_t pitch = GuestPitch(t.gw);
     uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
@@ -3844,7 +4305,7 @@ ComPtr<ID3D12Resource> D3D12Backend::Shrink(ID3D12Resource* src, D3D12_RESOURCE_
 }
 
 // a BGRA copy source to the CPU, rows packed; waits for the GPU
-bool D3D12Backend::ReadBack(ID3D12Resource* res, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
+bool D3D12Backend::ReadBack(ID3D12Resource* res, std::vector<uint8_t>& out, D3D12_SUBRESOURCE_FOOTPRINT* footprint) {
     D3D12_RESOURCE_DESC rd = res->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
     UINT rows;
@@ -3864,11 +4325,33 @@ bool D3D12Backend::ReadBack(ID3D12Resource* res, uint32_t w, uint32_t h, std::ve
     cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
     Flush();
     uint8_t* p = nullptr;
-    rb->Map(0, nullptr, reinterpret_cast<void**>(&p));
-    out.resize(size_t(w) * h * 4);
-    for (uint32_t y = 0; y < h; y++) std::memcpy(&out[size_t(y) * w * 4], p + size_t(y) * fp.Footprint.RowPitch, w * 4);
+    if (FAILED(rb->Map(0, nullptr, reinterpret_cast<void**>(&p)))) return false;
+    out.resize(size_t(rows) * row_size);
+    for (uint32_t y = 0; y < rows; y++)
+        std::memcpy(&out[size_t(y) * row_size], p + size_t(y) * fp.Footprint.RowPitch, size_t(row_size));
     rb->Unmap(0, nullptr);
+    if (footprint) {
+        *footprint = fp.Footprint;
+        footprint->RowPitch = UINT(row_size);
+    }
     return true;
+}
+
+// Keep the native depth-plane values. The 8-bit color export washes out small differences.
+void D3D12Backend::CaptureDepth(Target& target, const char* tag) {
+    if (target.res->GetDesc().SampleDesc.Count != 1) return;
+    Transition(target.res.Get(), target.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    std::vector<uint8_t> pixels;
+    D3D12_SUBRESOURCE_FOOTPRINT layout{};
+    if (!ReadBack(target.res.Get(), pixels, &layout)) return;
+    char name[80];
+    snprintf(name, sizeof(name), "%04u_%s_%08X.depth", cap_i_, tag, target.data);
+    if (FILE* file = _wfopen((cap_dir_ / name).c_str(), L"wb")) {
+        fwrite(pixels.data(), 1, pixels.size(), file);
+        fclose(file);
+        fprintf(cap_, "     %s %ux%u DXGI %u row_bytes %u\n", name, layout.Width, layout.Height,
+                unsigned(layout.Format), layout.RowPitch);
+    }
 }
 
 // BMP file and info header: byte offsets of the fields CapSave writes
@@ -3886,7 +4369,11 @@ constexpr uint32_t kBmpInfoBytes = 40;
 void D3D12Backend::CapSave(const CapImage& img, const char* name) {
     ComPtr<ID3D12Resource> down = Shrink(img.res, *img.state, img.fmt, img.w, img.h, {.mul = img.mul});
     std::vector<uint8_t> px;
-    if (!down || !ReadBack(down.Get(), img.w, img.h, px)) return;
+    if (!down || !ReadBack(down.Get(), px)) return;
+    SaveCaptureBitmap(name, px, img.w, img.h);
+}
+
+void D3D12Backend::SaveCaptureBitmap(const char* name, const std::vector<uint8_t>& px, uint32_t width, uint32_t height) {
     FILE* f = _wfopen((cap_dir_ / (std::string(name) + ".bmp")).c_str(), L"wb");
     if (!f) return;
     uint8_t hd[kBmpHeaderBytes] = {'B', 'M'};  // BITMAPFILEHEADER and BITMAPINFOHEADER, top down 32 bit
@@ -3894,8 +4381,8 @@ void D3D12Backend::CapSave(const CapImage& img, const char* name) {
     put(kBmpFileSize, kBmpHeaderBytes + uint32_t(px.size()));
     put(kBmpPixelOffset, kBmpHeaderBytes);
     put(kBmpInfoSize, kBmpInfoBytes);
-    put(kBmpWidth, img.w);
-    put(kBmpHeight, uint32_t(-int32_t(img.h)));
+    put(kBmpWidth, width);
+    put(kBmpHeight, uint32_t(-int32_t(height)));
     hd[kBmpPlanes] = 1;
     hd[kBmpBitCount] = 32;
     put(kBmpImageSize, uint32_t(px.size()));
@@ -3931,7 +4418,7 @@ void D3D12Backend::CapStep(const Surface& rt) {
 
 void D3D12Backend::Capture(Target& t, const char* tag, float mul) {
     if (!cap_) return;
-    char name[32];
+    char name[80];
     snprintf(name, sizeof(name), "%04u_%s_%08X", cap_i_, tag, t.data);
     CapSave({.res = t.res.Get(), .state = &t.state, .fmt = t.fmt, .w = t.gw, .h = t.gh, .mul = mul}, name);
 }

@@ -37,7 +37,8 @@ Settings& Get() {
 GraphicsSettings ReadGraphics() {
     std::lock_guard lock(graphics_lock);
     const auto& s = Get();
-    return {s.display_mode, s.width, s.height, s.render_percent, s.fps_cap, s.brightness_percent, s.vsync};
+    return {s.display_mode, s.width, s.height, s.render_percent, s.fps_cap, s.brightness_percent, s.fov_percent,
+            s.vsync, s.midtones_percent};
 }
 
 void SetGraphics(const GraphicsSettings& graphics) {
@@ -49,7 +50,9 @@ void SetGraphics(const GraphicsSettings& graphics) {
     s.render_percent = graphics.scale;
     s.fps_cap = graphics.cap;
     s.brightness_percent = graphics.brightness;
+    s.fov_percent = std::clamp(graphics.fov, kFovMin, kFovMax);
     s.vsync = graphics.vsync;
+    s.midtones_percent = std::clamp(graphics.midtones, kMidtonesMin, kMidtonesMax);
 }
 
 void Load() {
@@ -69,6 +72,8 @@ void Load() {
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.brightness_percent = std::clamp(t["brightness_percent"].value_or(s.brightness_percent), 50u, 150u);
+    s.midtones_percent = std::clamp(t["midtones_percent"].value_or(s.midtones_percent), kMidtonesMin, kMidtonesMax);
+    s.fov_percent = std::clamp(t["fov_percent"].value_or(s.fov_percent), kFovMin, kFovMax);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
@@ -95,6 +100,8 @@ toml::table Table() {
                   {"fps_cap", int64_t(graphics.cap)},
                   {"vsync", graphics.vsync},
                   {"brightness_percent", int64_t(graphics.brightness)},
+                  {"midtones_percent", int64_t(graphics.midtones)},
+                  {"fov_percent", int64_t(graphics.fov)},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},

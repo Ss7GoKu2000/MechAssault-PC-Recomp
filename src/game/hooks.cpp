@@ -16,9 +16,11 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <vector>
 #include <cstdlib>
 
 #include "app/app.h"
+#include "common/campaign_test.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "cpu/x86_context.h"
@@ -32,6 +34,7 @@ constexpr uint32_t kHorizontalFov = 0x88;
 struct CameraCull {
     uint32_t camera = 0;
     float width_scale = 1;
+    float fov_scale = 1;
     uint32_t original_fov = 0;
     bool adjusted = false;
 };
@@ -51,8 +54,33 @@ bool MechAssaultConsumeMouseLook(float& yaw, float& pitch);
 void MechAssaultOpenGraphics();
 void MechAssaultNotePauseMenu(bool native_graphics);
 
+static void ApplyCampaignTestLoadout(X86Context& ctx) {
+    const uint32_t player = kernel::R32(ctx.esi + 8);
+    const uint32_t mech = ctx.ebx;
+    CampaignTestLoadout loadout;
+    if (!player || kernel::R32(mech + 8) != player || !(kernel::R32(player + 4) & 0x800) ||
+        !kernel::R32(mech + 0xBC) || !MechAssaultConsumeCampaignTestRequest(loadout)) return;
+
+    // The mission's Attribute Entity action uses these operations for its player modifiers.
+    if (loadout.invulnerability) *static_cast<uint8_t*>(kernel::HostPtr(mech + 0x94)) = 1;
+    if (loadout.max_weapons) {
+        X86Context call = ctx;
+        call.ecx = mech;
+        kernel::CallGuest(call, 0x000F52E0, {2});  // Native level index for weapon level 3.
+    }
+    if (loadout.unlimited_ammo) {
+        X86Context call = ctx;
+        call.ecx = mech;
+        kernel::CallGuest(call, 0x000F1DE0, {});
+    }
+    MechAssaultReportCampaignTestLoadout(loadout);
+    LOGR("mechassault: applied campaign test loadout to the local mech");
+}
+
 // The native follow camera has resolved its target and is about to assemble the view yaw.
 __declspec(dllexport) void MechAssaultRawLook(X86Context& ctx, uint8_t*) {
+    static const bool campaign_test = std::getenv("MECHASSAULT_TEST_CAMPAIGN") != nullptr;
+    if (campaign_test) ApplyCampaignTestLoadout(ctx);
     const uint32_t camera = ctx.esi;
     const float yaw = ReadFloat(camera + 0x14C);
     const float pitch = ReadFloat(camera + 0x178);
@@ -107,8 +135,51 @@ __declspec(dllexport) void MechAssaultClampTerrainRow(X86Context& ctx, uint8_t*)
         LOGR("mechassault: clamped terrain row %d to %d (grid height %d)", requested, clamped, height);
 }
 
+static void ExportTerrainGrid(uint32_t grid) {
+    const uint32_t width = kernel::R32(grid + 4);
+    const uint32_t height = kernel::R32(grid + 8);
+    const uint32_t rows = kernel::R32(grid + 0x850);
+    const float step = ReadFloat(grid + 0x814);
+    if (!width || !height || width > 2048 || height > 2048 || !rows || !std::isfinite(step) || step <= 0) return;
+    std::lock_guard lock(diag::terrain_grid_export_lock);
+    if (!diag::terrain_grid_export_pending.exchange(false, std::memory_order_relaxed)) return;
+
+    const HANDLE self = GetCurrentProcess();
+    std::vector<uint32_t> row_addresses(height + 1);
+    std::vector<uint8_t> samples(size_t(width + 1) * (height + 1));
+    if (!ReadProcessMemory(self, kernel::HostPtr(rows), row_addresses.data(),
+                           row_addresses.size() * sizeof(uint32_t), nullptr)) {
+        LOGE("terrain grid: could not read row table");
+        return;
+    }
+    for (size_t i = 0; i < row_addresses.size(); ++i) {
+        if (!row_addresses[i] || !ReadProcessMemory(self, kernel::HostPtr(row_addresses[i]),
+                                                    samples.data() + i * (width + 1), width + 1, nullptr)) {
+            LOGE("terrain grid: could not read row %zu", i);
+            return;
+        }
+    }
+    std::array<float, 256> heights;
+    for (size_t i = 0; i < heights.size(); ++i) heights[i] = ReadFloat(grid + 0x14 + uint32_t(i) * 4);
+    FILE* file = _wfopen(diag::terrain_grid_export_path.c_str(), L"wb");
+    if (!file) {
+        LOGE("terrain grid: could not create export file");
+        return;
+    }
+    const bool okay = std::fwrite("MATG", 1, 4, file) == 4 &&
+                      std::fwrite(&width, sizeof(width), 1, file) == 1 &&
+                      std::fwrite(&height, sizeof(height), 1, file) == 1 &&
+                      std::fwrite(&step, sizeof(step), 1, file) == 1 &&
+                      std::fwrite(heights.data(), sizeof(float), heights.size(), file) == heights.size() &&
+                      std::fwrite(samples.data(), 1, samples.size(), file) == samples.size();
+    const bool closed = std::fclose(file) == 0;
+    if (okay && closed) LOGR("terrain grid: exported %ux%u cells at spacing %.4g", width, height, step);
+    else LOGE("terrain grid: could not finish writing export file");
+}
+
 // The terrain row has been selected and the first sample address is in ESI.
 __declspec(dllexport) void MechAssaultTraceTerrainRow(X86Context& ctx, uint8_t*) {
+    if (diag::terrain_grid_export_pending.load(std::memory_order_relaxed)) ExportTerrainGrid(ctx.ecx);
     if (!diag::TraceTerrain()) return;
     const uint32_t grid = ctx.ecx;
     const uint32_t column = kernel::R32(ctx.esp + 0x3C);
@@ -128,18 +199,24 @@ __declspec(dllexport) void MechAssaultNativeProjection(X86Context& ctx, uint8_t*
     const float camera_aspect = ReadFloat(matrix + 20) / x;
     if (std::abs(camera_aspect - kConsoleAspect) > 0.01f * kConsoleAspect) return;
     MechAssaultNoteGameCamera();
-    if (!diag::ultrawide_projection.load(std::memory_order_relaxed)) return;
+    if (diag::MoviePlaying(GetTickCount64())) return;
 
+    float aspect = kConsoleAspect;
     RECT client{};
-    if (!GetClientRect(static_cast<HWND>(app::Window()), &client) || client.right <= 0 || client.bottom <= 0) return;
-    const float aspect = float(client.right) / float(client.bottom);
-    const float scale = aspect / kConsoleAspect;
+    if (diag::ultrawide_projection.load(std::memory_order_relaxed) &&
+        GetClientRect(static_cast<HWND>(app::Window()), &client) && client.right > 0 && client.bottom > 0) {
+        aspect = float(client.right) / float(client.bottom);
+    }
+    const float fov_scale = app::ReadGraphics().fov / 100.0f;
+    const float width_scale = aspect / kConsoleAspect * fov_scale;
+    if (width_scale == 1.0f && fov_scale == 1.0f) return;
     for (uint32_t row = 0; row < 4; ++row) {
         const uint32_t column_x = matrix + row * 16;
-        WriteFloat(column_x, ReadFloat(column_x) / scale);
+        WriteFloat(column_x, ReadFloat(column_x) / width_scale);
+        if (fov_scale != 1.0f) WriteFloat(column_x + 4, ReadFloat(column_x + 4) / fov_scale);
     }
-    cull = {ctx.ebx, scale, 0, false};
-    LOG_FIRST(4, "mechassault: camera aspect %.4f, frustum width scale %.4f", aspect, scale);
+    cull = {ctx.ebx, width_scale, fov_scale, 0, false};
+    LOG_FIRST(4, "mechassault: camera aspect %.4f, frustum width scale %.4f", aspect, width_scale);
 }
 
 // The game's culler builds horizontal and vertical planes from the same stored FOV.
@@ -155,13 +232,14 @@ __declspec(dllexport) void MechAssaultNativeCullSides(X86Context& ctx, uint8_t*)
 
 __declspec(dllexport) void MechAssaultNativeCullVertical(X86Context& ctx, uint8_t*) {
     if (cull.adjusted && ctx.ebx == cull.camera) {
-        kernel::W32(ctx.ebx + kHorizontalFov, cull.original_fov);
-        cull.adjusted = false;
+        const float original = std::bit_cast<float>(cull.original_fov);
+        const float scaled = std::atan(std::tan(original * kHalfDegree) * cull.fov_scale) / kHalfDegree;
+        kernel::W32(ctx.ebx + kHorizontalFov, cull.fov_scale == 1.0f ? cull.original_fov : std::bit_cast<uint32_t>(scaled));
     }
 }
 
-__declspec(dllexport) void MechAssaultNativeCullDone(X86Context& ctx, uint8_t* base) {
-    MechAssaultNativeCullVertical(ctx, base);
+__declspec(dllexport) void MechAssaultNativeCullDone(X86Context&, uint8_t*) {
+    if (cull.adjusted) kernel::W32(cull.camera + kHorizontalFov, cull.original_fov);
     cull = {};
 }
 #include "kernel/memory.h"

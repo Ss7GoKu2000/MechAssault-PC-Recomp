@@ -223,6 +223,8 @@ const char* kVsEpilogue = R"(
     // w 0 is screen space; clamped to 2^-64 its clip coordinates near 1e-20 lose draws on AMD, w 1 draws the same
     p.w = p.w == 0 ? 1 : magclamp(p.w);
     precise float4 q;
+    // Match Xbox integer pixel centers for the diagnostic lightmap copy.
+    p.xy += mat[4].z;
     // full screen passes drawn half a pixel up-left for the console's integer pixel centers stop half a pixel short
     // of the far edges on D3D12's, which upscaled leaves the last host columns and rows undrawn
     // surf.w set: a point, which stays put since pulled out it would leave the target
@@ -907,7 +909,10 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    }\n";
     }
     s += "    oFog = " + v(5, "float4(0,0,0,0)") + ";\n";
-    if (pretransformed) return s + kVsEpilogue;
+    if (pretransformed) {
+        s += "    if (mat[4].y != 0) oFog.x = mat[4].y == 1 ? rhw.z : w;\n";
+        return s + kVsEpilogue;
+    }
     s += R"(
     VOut o;
     // like the pretransformed ones, target sized passes end half a console pixel short of the far edges
@@ -923,14 +928,15 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    o.fogamt = fogfactor(abs(cp.z));
+    float fogDistance = mat[4].y == 2 ? length(vp) : mat[4].y == 1 ? abs(vp.z) : abs(cp.z);
+    o.fogamt = fogfactor(fogDistance);
     return o;
 }
 )";
     return s;
 }
 
-std::string PixelHlsl(const PixelKey& k) {
+std::string PixelHlsl(const PixelKey& k, TerrainDebugView terrain_view) {
     std::string s = Common();
     s += PsHelpers();
     for (int i = 0; i < 4; i++) {
@@ -949,6 +955,21 @@ std::string PixelHlsl(const PixelKey& k) {
             body += TexFetch(k, i);
             body += Hooks().Fetched(k.tex[i], i);
         }
+        if (terrain_view == TerrainDebugView::SmoothLightmap) {
+            body += "float2 lightmapUv = " + TexUv(k.tex[3], 3, "tc3.xy / tc3.w") + ";\n";
+            body += R"(
+float2 lightmapTexels = lightmapUv * texsize[3].xy;
+float footprint = max(length(ddx(lightmapTexels)), length(ddy(lightmapTexels)));
+float2 radius = 0.5 / texsize[3].xy;
+float3 filteredLightmap = (
+    tex3.SampleLevel(smp3, lightmapUv + radius * float2(-1, -1), 0).rgb +
+    tex3.SampleLevel(smp3, lightmapUv + radius * float2( 1, -1), 0).rgb +
+    tex3.SampleLevel(smp3, lightmapUv + radius * float2(-1,  1), 0).rgb +
+    tex3.SampleLevel(smp3, lightmapUv + radius * float2( 1,  1), 0).rgb) * 0.25;
+t3.rgb = lerp(filteredLightmap, t3.rgb, smoothstep(0.25, 1.0, footprint));
+)";
+        }
+        if (terrain_view == TerrainDebugView::FlatLighting) body += "t3.rgb = float3(0.127, 0.162, 0.232);\n";
         for (int i = 0; i < 4; i++) {
             uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
             bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
@@ -1012,6 +1033,16 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
     if (k.alphatest) body += "alphatest(outc.a);\n";
+    if (terrain_view == TerrainDebugView::LightmapCoordinates) {
+        // Red and green store the column and row of the 256x256 guest lightmap.
+        body += "outc.rgb = float3(floor(saturate(" + TexUv(k.tex[3], 3, "tc3.xy / tc3.w") +
+                ") * 255.999) / 255.0, 1);\n";
+    }
+    if (terrain_view == TerrainDebugView::LightmapOnly) body += "outc.rgb = t3.rgb;\n";
+    if (terrain_view == TerrainDebugView::MaterialMask) body += "outc.rgb = t0.aaa;\n";
+    if (terrain_view == TerrainDebugView::SeamQuad) body += "outc.rgb = float3(1, 0.75, 0.08);\n";
+    if (terrain_view == TerrainDebugView::SeamMesh) body += "outc.rgb = float3(1, 0.08, 0.85);\n";
+    if (terrain_view == TerrainDebugView::UnshadedLightmapCopy) body += "outc.rgb = t0.rgb;\n";
     body += Hooks().Output() + "return outc;\n}\n";
     s += body;
     return k.quad ? QuadHlsl(std::move(s)) : s;

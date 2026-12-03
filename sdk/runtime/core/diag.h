@@ -31,6 +31,9 @@ struct TerrainSample {
     uint32_t grid, row_table, row_base, sample;
     int32_t x, y, width, height, columns, rows_remaining;
 };
+inline std::atomic<bool> terrain_grid_export_pending{false};
+inline std::mutex terrain_grid_export_lock;
+inline std::filesystem::path terrain_grid_export_path;
 inline thread_local TerrainSample terrain_sample{};
 
 inline bool TraceTerrain() {
@@ -50,6 +53,10 @@ inline bool MoviePlaying(uint64_t now) {
 inline std::atomic<bool> overlay_open{false};
 inline std::atomic<bool> ultrawide_projection{true};
 inline std::atomic<bool> overlay_capture{false};
+inline std::atomic<bool> flatten_terrain_baked_lighting{false};
+inline std::atomic<bool> show_terrain_material_mask{false};
+inline std::atomic<bool> test_ice_seam_depth{false};
+inline std::atomic<bool> test_lightmap_copy_rgb{false};
 enum class ProjectedDarkeningTest { Off, SkipDraws, BiasDepth };
 inline std::atomic<ProjectedDarkeningTest> projected_darkening_test{ProjectedDarkeningTest::BiasDepth};
 

@@ -23,20 +23,25 @@ struct Settings {
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
     uint32_t brightness_percent = 100;
+    uint32_t fov_percent = 100;
     uint32_t aniso = 0;              // 0 as the game asks
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
+    uint32_t midtones_percent = 100;
 };
 
 Settings& Get();
 struct GraphicsSettings {
     DisplayMode mode;
-    uint32_t width, height, scale, cap, brightness;
+    uint32_t width, height, scale, cap, brightness, fov;
     bool vsync;
+    uint32_t midtones = 100;
 };
+inline constexpr uint32_t kFovMin = 75, kFovMax = 200;
+inline constexpr uint32_t kMidtonesMin = 80, kMidtonesMax = 140;
 GraphicsSettings ReadGraphics();
 void SetGraphics(const GraphicsSettings& graphics);
 void Load();

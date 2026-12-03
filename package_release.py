@@ -49,10 +49,11 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
 
     source = [(ROOT / name, name) for name in PROJECT_FILES]
-    for directory in ("config", "src", "sdk", "launcher"):
+    for directory in ("config", "src", "sdk", "launcher", "docs"):
         source.extend((file, file.relative_to(ROOT).as_posix()) for file in source_files(ROOT / directory))
 
     windows = [(ROOT / name, name) for name in RUNTIME_FILES]
+    windows.extend((file, file.relative_to(ROOT).as_posix()) for file in source_files(ROOT / "docs"))
     launcher = output / "MechAssault.exe"
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run(
@@ -60,6 +61,8 @@ def main():
          "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
          "/reference:System.Web.Extensions.dll", "/reference:System.IO.Compression.dll",
          "/reference:System.IO.Compression.FileSystem.dll", f"/out:{launcher}",
+         f"/resource:{ROOT / 'launcher/LauncherArt.jpg'},MechAssault.LauncherArt.jpg",
+         f"/win32icon:{ROOT / 'launcher/MechAssault.ico'}",
          str(ROOT / "launcher/Launcher.cs"), str(ROOT / "launcher/Installer.cs")],
         check=True,
     )

@@ -141,7 +141,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    if (msg == WM_KEYDOWN && wp == VK_F2 && diag::overlay_open.load()) {
+    if (msg == WM_KEYDOWN && wp == VK_F2) {
         if (!(lp & (1u << 30))) diag::overlay_capture = true;
         return 0;
     }
