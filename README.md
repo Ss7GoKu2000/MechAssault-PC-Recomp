@@ -2,6 +2,44 @@
 
 Unofficial Windows x64 build of the original Xbox MechAssault using [XboxXBERecomp](https://github.com/TGP482/XboxXBERecomp). The release includes a launcher and the tools that build the game code locally. Supply a compatible copy of the game yourself.
 
+## v0.1.6 screenshots
+
+### Launcher
+
+Choose an Xbox disc image or extracted game folder, check for updates, and open the save or logs folder from the launcher.
+
+![MechAssault v0.1.6 launcher with game source, Play, updates, and folder shortcuts](docs/screenshots/launcher.jpg)
+
+### Graphics and input panels
+
+Open **Graphics** from **Options**, the pause menu, or **F8**. Press **F7** to change bindings, mouse sensitivity, invert Y, and mouse-wheel weapon cycling.
+
+| Graphics (F8) | Keyboard and Mouse (F7) |
+| --- | --- |
+| ![Graphics panel with display mode, render scale, VSync, frame-rate cap, brightness, midtones, and FOV](docs/screenshots/graphics.jpg) | ![Keyboard and Mouse panel showing sensitivity and editable movement, weapon, and jump-jet bindings](docs/screenshots/keyboard-mouse.jpg) |
+
+### Field of view
+
+The slider ranges from **75% to 200%**. These screenshots show the same position in *Going Down Hard* at the default and maximum settings. At 200%, more of the hillside and dropship fit in view.
+
+| Default FOV (100%) | Maximum FOV (200%) |
+| --- | --- |
+| ![Default field of view with the Cougar and dropship landing gear](docs/screenshots/fov-100.jpg) | ![Maximum field of view showing more of the hillside and dropship](docs/screenshots/fov-200.jpg) |
+
+### Midtones
+
+Raising **Midtones** brings out detail in darker parts of the scene. Both screenshots use the default field of view and brightness.
+
+| Default midtones (100%) | Raised midtones (140%) |
+| --- | --- |
+| ![Default midtones at the start of Going Down Hard](docs/screenshots/fov-100.jpg) | ![Raised midtones reveal more detail in the grass and the Cougar](docs/screenshots/midtones-140.jpg) |
+
+### Diagnostics
+
+Press **F1** to inspect audio and rendering options. Press **F2** to capture a frame for troubleshooting.
+
+![F1 diagnostics panel with fog tests, terrain lightmap views, and audio and draw-pass tabs](docs/screenshots/diagnostics.jpg)
+
 ## Play the private test build
 
 1. Extract the entire Windows ZIP into a writable folder, such as `Documents\MechAssault-PC`.
@@ -61,3 +99,7 @@ Work in a separate checkout or copy. Supply that revision's extracted game files
 - **Source ZIP** — launcher and project source, SDK, configuration, build files, and upstream license notices.
 
 Neither archive contains a disc image, Xbox executable, game assets, saved data, or a precompiled game-code DLL. See `sdk/LICENSE` and `sdk/THIRD_PARTY.txt` in source. This project is independent of Microsoft and Day 1 Studios. Camera and frustum hook research draws on the public [CaiusCodes MechAssault PC Recomp](https://github.com/CaiusCodes/MechAssault-Xbox-PC-Recomp).
+
+### Contributors
+
+- **ChatGPT (OpenAI)** — development, debugging, testing, and documentation assistance.
